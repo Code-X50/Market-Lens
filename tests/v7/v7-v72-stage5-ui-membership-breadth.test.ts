@@ -615,6 +615,15 @@ test('V7.2 Stage 5.3: Equal-count substitution mints new snapshot, FROZEN_RUNTIM
   );
   assert.match(noListingDate.timeframes['1d'].failureDetail ?? '', /unknown/i);
 
+  for (const listingDate of ['2010-01-01', '2026-02-31', '2027-01-01']) {
+    const coverage = evaluateV7Eligibility({
+      symbol: 'SHORT90', instrumentId: 'NSE:SHORT90', candles1d: shortDaily,
+      candles1w: [], candles2h: [], candles30m: [], benchmarkDaily: benchDaily, benchmarkWeekly: [],
+      now, isCachedSnapshot: false, isReplayMode: true, listingDate,
+    });
+    assert.equal(coverage.timeframes['1d'].failureCategory, 'MISSING_HISTORY', listingDate);
+  }
+
   const withListingDate = evaluateV7Eligibility({
     symbol: 'SHORT90',
     instrumentId: 'NSE:SHORT90',

@@ -97,7 +97,8 @@ export class EodhdProvider implements MarketDataProvider {
 
     const now = new Date().toISOString();
     return rows
-      .filter((r) => r.date && r.open > 0 && r.high > 0 && r.low > 0 && r.close > 0)
+      .filter((r) => r.date && r.open > 0 && r.high > 0 && r.low > 0 && r.close > 0 &&
+        (params.adjustmentMode === 'RAW' || (r.adjusted_close != null && r.adjusted_close > 0)))
       .map((r) => {
         let o = r.open;
         let h = r.high;

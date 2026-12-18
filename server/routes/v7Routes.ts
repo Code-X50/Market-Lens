@@ -48,6 +48,69 @@ import {
 import type { V7Status, V7SymbolEvaluation } from '../quant/v7/types.ts';
 import { getMembershipAuditSummary } from '../universe/universes.ts';
 
+function filterScannerRows(req: Request, scoped: ReturnType<typeof loadScopedV7Evaluations>) {
+  const group = req.query.group ? String(req.query.group).trim().toUpperCase() : 'ALL';
+  const status = req.query.status ? String(req.query.status).trim().toUpperCase() : 'ALL';
+  const setupType = req.query.setupType ? String(req.query.setupType).trim().toUpperCase() : 'ALL';
+  const eligibilityFilter = req.query.eligibility
+    ? String(req.query.eligibility).trim().toUpperCase()
+    : 'ALL';
+  const alphaGroup = req.query.alphaGroup ? String(req.query.alphaGroup).trim().toUpperCase() : 'ALL';
+  const minOpp = req.query.minOpportunityScore ? Number(req.query.minOpportunityScore) : 0;
+  const minTrend = req.query.minTrendStrength ? Number(req.query.minTrendStrength) : 0;
+  const search = String(req.query.search || '').trim().toUpperCase();
+  const sortBy = String(req.query.sortBy || 'SCORE').trim().toUpperCase();
+  const allItems = scoped.rows.map((r) =>
+    r.evaluation
+      ? { ...r.evaluation, processingOutcome: r.processingOutcome }
+      : buildPendingStubEvaluation(r)
+  );
+
+  const filtered = allItems.filter((e) => {
+    if (group !== 'ALL' && e.dashboardGroup !== group) return false;
+    if (status !== 'ALL' && e.status !== status) return false;
+    if (setupType !== 'ALL' && e.setupType !== setupType) return false;
+    if (eligibilityFilter === 'WATCH_ELIGIBLE' && !e.eligibility?.watchEligible) return false;
+    if (eligibilityFilter === 'TRIGGER_ELIGIBLE' && !e.eligibility?.triggerEligible) return false;
+    if (eligibilityFilter === 'WATCH_ONLY' && !e.eligibility?.watchOnlyMissingIntraday) return false;
+    if (eligibilityFilter === 'DATA_BLOCKED' && e.eligibility?.watchEligible) return false;
+    if (!matchesAlphaGroup(e.symbol, alphaGroup)) return false;
+    if (minOpp > 0 && (e.scores?.earlyOpportunityScore ?? 0) < minOpp) return false;
+    if (minTrend > 0 && (e.scores?.trendStrength ?? 0) < minTrend) return false;
+    if (
+      search &&
+      !e.symbol.includes(search) &&
+      !(e.companyName ?? '').toUpperCase().includes(search)
+    ) {
+      return false;
+    }
+    return true;
+  });
+
+  filtered.sort((a, b) => {
+    if (sortBy === 'SYMBOL') return a.symbol.localeCompare(b.symbol);
+    if (sortBy === 'TREND') {
+      return (
+        (b.scores?.trendStrength ?? 0) - (a.scores?.trendStrength ?? 0) ||
+        (b.scores?.earlyOpportunityScore ?? 0) - (a.scores?.earlyOpportunityScore ?? 0) ||
+        a.symbol.localeCompare(b.symbol)
+      );
+    }
+    // Default SCORE sort: status precedence first, then earlyOpportunityScore DESC, trendStrength DESC, symbol ASC
+    const pDiff =
+      (STATUS_PRECEDENCE[a.status as V7Status] ?? 99) -
+      (STATUS_PRECEDENCE[b.status as V7Status] ?? 99);
+    if (pDiff !== 0) return pDiff;
+    return (
+      (b.scores?.earlyOpportunityScore ?? 0) - (a.scores?.earlyOpportunityScore ?? 0) ||
+      (b.scores?.trendStrength ?? 0) - (a.scores?.trendStrength ?? 0) ||
+      a.symbol.localeCompare(b.symbol)
+    );
+  });
+
+  return filtered;
+}
+
 function matchesAlphaGroup(symbol: string, alphaGroup: string): boolean {
   if (!alphaGroup || alphaGroup === 'ALL') return true;
   const ch = (symbol || '').trim().toUpperCase().charCodeAt(0);
@@ -508,35 +571,26 @@ export function mountV7Routes(router: Router): void {
     );
 
     const positions = listOpenPositionsV7(db);
-    const positionMap = new Map(positions.map((p) => [p.symbol, p]));
-    const allLatest = loadAllV7Evaluations(db);
-    const positionEvaluations = allLatest.filter(
-      (e) => e.dashboardGroup === 'POSITIONS_AND_EXITS' || positionMap.has(e.symbol)
-    );
+    const positionEvaluations = loadAllV7Evaluations(db, true);
 
     const coverage = getV7CoverageSummary(db, 0, {
       universeId,
       runId: scoped.runId,
       membershipSnapshotId: scoped.membershipSnapshotId,
-    });
-    const syncProgress = getActiveV7SyncProgress() ?? loadLatestV7SyncProgress(db, universeId);
+    }, scoped);
+    const liveProgress = getActiveV7SyncProgress();
+    const syncProgress = liveProgress?.universeId === universeId ? liveProgress : loadLatestV7SyncProgress(db, universeId);
     const alerts = listV7Alerts(db, { limit: 25 });
-    const unacknowledgedAlertsCount = alerts.filter((a) => !a.acknowledged).length;
+    const unacknowledgedAlertsCount = Number(
+      db.prepare('SELECT COUNT(*) AS n FROM v7_alerts WHERE acknowledged = 0').get()?.n ?? 0
+    );
     const scheduler = getSchedulerStatus(db);
     const breadth = computeScopedBreadthSummary(scoped.rows, scoped.membershipCount);
 
-    const lastDataTimestamp =
-      (
-        db.prepare(`SELECT MAX(candle_end) as t FROM market_candles WHERE timeframe = '30m'`).get() as
-          | { t: string | null }
-          | undefined
-      )?.t ??
-      (
-        db.prepare(`SELECT MAX(session_date) as t FROM daily_candles`).get() as
-          | { t: string | null }
-          | undefined
-      )?.t ??
-      null;
+    const lastDataTimestamp = evaluatedList.reduce<string | null>((latest, ev) => {
+      const stamp = ev.price.displayPriceTimestamp;
+      return stamp && (!latest || Date.parse(stamp) > Date.parse(latest)) ? stamp : latest;
+    }, null);
 
     const anyCached = evaluatedList.some((e) => e.eligibility.isCachedSnapshot);
     const anyDelayed = evaluatedList.some((e) => e.eligibility.isDelayed);
@@ -625,19 +679,8 @@ export function mountV7Routes(router: Router): void {
     const db = getDb();
     const universeId = String(req.query.universeId || 'NIFTY_500').trim().toUpperCase();
     const runId = req.query.runId ? String(req.query.runId).trim() : null;
-    const group = req.query.group ? String(req.query.group).trim().toUpperCase() : 'ALL';
-    const status = req.query.status ? String(req.query.status).trim().toUpperCase() : 'ALL';
-    const setupType = req.query.setupType ? String(req.query.setupType).trim().toUpperCase() : 'ALL';
-    const eligibilityFilter = req.query.eligibility
-      ? String(req.query.eligibility).trim().toUpperCase()
-      : 'ALL';
-    const alphaGroup = req.query.alphaGroup ? String(req.query.alphaGroup).trim().toUpperCase() : 'ALL';
-    const minOpp = req.query.minOpportunityScore ? Number(req.query.minOpportunityScore) : 0;
-    const minTrend = req.query.minTrendStrength ? Number(req.query.minTrendStrength) : 0;
-    const search = String(req.query.search || '').trim().toUpperCase();
-    const sortBy = String(req.query.sortBy || 'SCORE').trim().toUpperCase();
-    const page = Math.max(1, Number(req.query.page ?? 1));
-    const pageSize = Math.min(600, Math.max(1, Number(req.query.pageSize ?? req.query.limit ?? 50)));
+    const page = Math.max(1, Math.trunc(Number(req.query.page)) || 1);
+    const pageSize = Math.min(600, Math.max(1, Math.trunc(Number(req.query.pageSize ?? req.query.limit)) || 50));
 
     const runMismatch = validateRunIdForUniverse(db, universeId, runId);
     if (runMismatch) {
@@ -646,53 +689,7 @@ export function mountV7Routes(router: Router): void {
     }
 
     const scoped = loadScopedV7Evaluations(db, { universeId, runId });
-    const allItems = scoped.rows.map((r) =>
-      r.evaluation
-        ? { ...r.evaluation, processingOutcome: r.processingOutcome }
-        : buildPendingStubEvaluation(r)
-    );
-
-    const filtered = allItems.filter((e) => {
-      if (group !== 'ALL' && e.dashboardGroup !== group) return false;
-      if (status !== 'ALL' && e.status !== status) return false;
-      if (setupType !== 'ALL' && e.setupType !== setupType) return false;
-      if (eligibilityFilter === 'WATCH_ELIGIBLE' && !e.eligibility?.watchEligible) return false;
-      if (eligibilityFilter === 'TRIGGER_ELIGIBLE' && !e.eligibility?.triggerEligible) return false;
-      if (eligibilityFilter === 'WATCH_ONLY' && !e.eligibility?.watchOnlyMissingIntraday) return false;
-      if (eligibilityFilter === 'DATA_BLOCKED' && e.eligibility?.watchEligible) return false;
-      if (!matchesAlphaGroup(e.symbol, alphaGroup)) return false;
-      if (minOpp > 0 && (e.scores?.earlyOpportunityScore ?? 0) < minOpp) return false;
-      if (minTrend > 0 && (e.scores?.trendStrength ?? 0) < minTrend) return false;
-      if (
-        search &&
-        !e.symbol.includes(search) &&
-        !(e.companyName ?? '').toUpperCase().includes(search)
-      ) {
-        return false;
-      }
-      return true;
-    });
-
-    filtered.sort((a, b) => {
-      if (sortBy === 'SYMBOL') return a.symbol.localeCompare(b.symbol);
-      if (sortBy === 'TREND') {
-        return (
-          (b.scores?.trendStrength ?? 0) - (a.scores?.trendStrength ?? 0) ||
-          (b.scores?.earlyOpportunityScore ?? 0) - (a.scores?.earlyOpportunityScore ?? 0) ||
-          a.symbol.localeCompare(b.symbol)
-        );
-      }
-      // Default SCORE sort: status precedence first, then earlyOpportunityScore DESC, trendStrength DESC, symbol ASC
-      const pDiff =
-        (STATUS_PRECEDENCE[a.status as V7Status] ?? 99) -
-        (STATUS_PRECEDENCE[b.status as V7Status] ?? 99);
-      if (pDiff !== 0) return pDiff;
-      return (
-        (b.scores?.earlyOpportunityScore ?? 0) - (a.scores?.earlyOpportunityScore ?? 0) ||
-        (b.scores?.trendStrength ?? 0) - (a.scores?.trendStrength ?? 0) ||
-        a.symbol.localeCompare(b.symbol)
-      );
-    });
+    const filtered = filterScannerRows(req, scoped);
 
     const totalPages = Math.max(1, Math.ceil(filtered.length / pageSize));
     const safePage = Math.min(page, totalPages);
@@ -717,14 +714,6 @@ export function mountV7Routes(router: Router): void {
     const db = getDb();
     const universeId = String(req.query.universeId || 'NIFTY_500').trim().toUpperCase();
     const runId = req.query.runId ? String(req.query.runId).trim() : null;
-    const group = req.query.group ? String(req.query.group).trim().toUpperCase() : 'ALL';
-    const status = req.query.status ? String(req.query.status).trim().toUpperCase() : 'ALL';
-    const eligibilityFilter = req.query.eligibility
-      ? String(req.query.eligibility).trim().toUpperCase()
-      : 'ALL';
-    const alphaGroup = req.query.alphaGroup ? String(req.query.alphaGroup).trim().toUpperCase() : 'ALL';
-    const search = String(req.query.search || '').trim().toUpperCase();
-
     const runMismatch = validateRunIdForUniverse(db, universeId, runId);
     if (runMismatch) {
       res.status(400).json({ error: 'mismatched_run_id', message: runMismatch });
@@ -732,28 +721,7 @@ export function mountV7Routes(router: Router): void {
     }
 
     const scoped = loadScopedV7Evaluations(db, { universeId, runId });
-    const filtered = scoped.rows
-      .map((r) =>
-        r.evaluation
-          ? { ...r.evaluation, processingOutcome: r.processingOutcome }
-          : buildPendingStubEvaluation(r)
-      )
-      .filter((e) => {
-        if (group !== 'ALL' && e.dashboardGroup !== group) return false;
-        if (status !== 'ALL' && e.status !== status) return false;
-        if (eligibilityFilter === 'WATCH_ELIGIBLE' && !e.eligibility?.watchEligible) return false;
-        if (eligibilityFilter === 'TRIGGER_ELIGIBLE' && !e.eligibility?.triggerEligible) return false;
-        if (eligibilityFilter === 'DATA_BLOCKED' && e.eligibility?.watchEligible) return false;
-        if (!matchesAlphaGroup(e.symbol, alphaGroup)) return false;
-        if (
-          search &&
-          !e.symbol.includes(search) &&
-          !(e.companyName ?? '').toUpperCase().includes(search)
-        ) {
-          return false;
-        }
-        return true;
-      });
+    const filtered = filterScannerRows(req, scoped);
 
     const headers = [
       'Symbol',

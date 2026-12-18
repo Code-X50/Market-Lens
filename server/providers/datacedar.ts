@@ -101,7 +101,9 @@ function extractRawRowsBySymbol(
           targetSym = rec.sid.split(':')[1].trim().toUpperCase();
         }
       }
-      if (!targetSym) continue;
+      // v3 may put the exchange prefix in symbol itself, e.g. NSE:RELIANCE.
+      if (targetSym?.startsWith(`${exchange}:`)) targetSym = targetSym.slice(exchange.length + 1);
+      if (!targetSym || !cleanedSymbols.includes(targetSym)) continue;
       if (!rawRowsBySymbol.has(targetSym)) rawRowsBySymbol.set(targetSym, []);
       rawRowsBySymbol.get(targetSym)!.push(item);
     }
@@ -177,6 +179,20 @@ export function parseDataCedarSubBarsTo30m(
         continue;
       }
       const b = parsedBar.data;
+      // A complete 30m bucket requires complete, correctly adjusted sub-bars.
+      const adjustment = String(b.adjustment ?? '').toLowerCase();
+      const interval = b.timeframe?.toLowerCase().replace(/min$/, 'm');
+      const input = rawRow as Record<string, unknown>;
+      const rawVolume = input.volume ?? input.v;
+      if ((interval && interval !== `${params.sourceIntervalMinutes}m`) ||
+          (adjustment && (adjustment === 'raw') !== (params.adjustmentMode === 'RAW')) ||
+          (b.expected_minutes != null && Number(b.expected_minutes) !== params.sourceIntervalMinutes) ||
+          (b.constituent_minutes != null && Number(b.constituent_minutes) !== params.sourceIntervalMinutes) ||
+          rawVolume == null || String(rawVolume).trim() === '' || !Number.isFinite(Number(rawVolume)) ||
+          Number(rawVolume) < 0) {
+        rejectedRows++;
+        continue;
+      }
       const rawTs = b.ts_ms ?? b.t ?? b.timestamp;
       const startMs = parseIntradayTimestampToMs(rawTs);
       if (startMs === null) {
@@ -400,7 +416,7 @@ export class DataCedarProvider implements MarketDataProvider {
   private lastSuccessAt: string | null = null;
   private avgResponseMs = 0;
   private rateLimitRemainingPerSec: number | null = null;
-  private verifiedAt: string | null = null;
+  private emptyIntradayResponse = false;
   private readonly requestTimestamps: number[] = [];
   private readonly inFlight = new Map<string, Promise<Map<string, MarketCandle[]>>>();
 
@@ -560,8 +576,6 @@ export class DataCedarProvider implements MarketDataProvider {
       }
 
       pages.push(json);
-      this.verifiedAt = new Date().toISOString();
-      this.lastSuccessAt = this.verifiedAt;
 
       const env = dataCedarEnvelopeSchema.safeParse(json);
       const nextCursor = env.success ? env.data.pagination?.next_cursor ?? null : null;
@@ -606,7 +620,7 @@ export class DataCedarProvider implements MarketDataProvider {
     const startIso = new Date(clampedFromMs).toISOString();
     const endIso = new Date(params.toMs).toISOString();
 
-    const dedupeKey = `${this.id}:${params.exchange}:${cleanedSymbols.join(',')}:30m:${Math.floor(
+    const dedupeKey = `${this.id}:${params.exchange}:${cleanedSymbols.join(',')}:30m:${params.adjustmentMode}:${params.includeShortenedClosingCandle}:${Math.floor(
       clampedFromMs / 1800_000
     )}:${Math.floor(params.toMs / 300_000)}`;
     const existingFlight = this.inFlight.get(dedupeKey);
@@ -667,6 +681,8 @@ export class DataCedarProvider implements MarketDataProvider {
         );
       }
 
+      this.emptyIntradayResponse = !Array.from(merged.values()).some(rows => rows.length > 0);
+      if (!this.emptyIntradayResponse) this.lastSuccessAt = new Date().toISOString();
       return merged;
     })();
 
@@ -857,13 +873,13 @@ export class DataCedarProvider implements MarketDataProvider {
       };
     }
 
-    const verified = Boolean(this.verifiedAt || this.lastSuccessAt);
+    const verified = Boolean(this.lastSuccessAt);
     return {
       providerId: this.id,
       name: this.name,
       enabled: true,
       configured: true,
-      status: verified ? 'CONNECTION_VERIFIED' : 'CONFIGURED_UNVERIFIED',
+      status: this.emptyIntradayResponse ? 'DEGRADED' : verified ? 'CONNECTION_VERIFIED' : 'CONFIGURED_UNVERIFIED',
       quotaLimit: null,
       quotaRemaining: null,
       latestAvailableSession: null,
@@ -873,9 +889,11 @@ export class DataCedarProvider implements MarketDataProvider {
       last429At: this.last429At,
       lastSuccessAt: this.lastSuccessAt,
       capabilities: this.capabilities,
-      message: verified
-        ? `Key verified (${this.verifiedAt ?? this.lastSuccessAt}). ${this.capabilities.tierNote}`
-        : `Configured (unverified — no live probe succeeded yet). ${this.capabilities.tierNote}`,
+      message: this.emptyIntradayResponse
+        ? 'DataCedar responded without complete matching 30M candles.'
+        : verified
+          ? `Last successful data request at ${this.lastSuccessAt}. ${this.capabilities.tierNote}`
+          : `Configured (unverified — no live probe succeeded yet). ${this.capabilities.tierNote}`,
       checkedAt,
     };
   }
@@ -904,7 +922,7 @@ export class DataCedarProvider implements MarketDataProvider {
         name: this.name,
         enabled: true,
         configured: true,
-        status: 'CONNECTION_VERIFIED',
+        status: latest ? 'CONNECTION_VERIFIED' : 'DEGRADED',
         quotaLimit: null,
         quotaRemaining: null,
         latestAvailableSession: latest,
@@ -916,7 +934,7 @@ export class DataCedarProvider implements MarketDataProvider {
         capabilities: this.capabilities,
         message: latest
           ? `Connection verified via /v3/stocks/nse:reliance/bars (15m→30M rollup). Latest 30M candle: ${latest}.`
-          : `Key verified (${this.verifiedAt ?? checkedAt}; 0 completed 30M bars in last 5d window). ${this.capabilities.tierNote}`,
+          : 'DataCedar responded without complete matching RELIANCE 30M candles in the last five days.',
         checkedAt,
       };
     } catch (err) {

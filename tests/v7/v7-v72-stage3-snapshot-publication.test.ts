@@ -356,6 +356,10 @@ test('V7.2 Stage 3: Full 500-symbol snapshot preserved across RETRY_MISSING (470
       assert.equal(csvLines.length, 501, 'CSV must include header + 500 distinct rows');
       assert.ok(csvLines.some((l) => l.startsWith('Q500,')));
 
+      const filteredCsv = await getText('/api/v7/scanner/export.csv?universeId=NIFTY_500&minOpportunityScore=101');
+      assert.equal(filteredCsv.status, 200);
+      assert.equal(filteredCsv.text.trim(), csvLines[0].trim(), 'Score filter must apply to CSV too');
+
       // 5. SINGLE_SYMBOL job must NEVER displace the full 500-symbol published snapshot
       await runV7SyncAndScan(db, {
         mode: 'SINGLE_SYMBOL',

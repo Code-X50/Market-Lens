@@ -23,7 +23,7 @@ import {
   validateV7SetupParams,
   type V7SetupParams,
 } from './config.ts';
-import { revalidateEntryAtDelivery, sortV7Evaluations } from './evaluator.ts';
+import { hasValidEntryTiming, revalidateEntryAtDelivery, sortV7Evaluations } from './evaluator.ts';
 import type {
   V7CoverageDiagnostic,
   V7CoverageSummary,
@@ -446,7 +446,7 @@ export function persistV7Evaluation(
         const prevPayload = JSON.parse(existingEval.payload_json) as V7SymbolEvaluation;
         const prevCandle = prevPayload.price?.displayPriceTimestamp ?? prevPayload.evaluatedAt;
         const nextCandle = evaluation.price?.displayPriceTimestamp ?? evaluation.evaluatedAt;
-        if (prevCandle && nextCandle && nextCandle < prevCandle && !evaluation.eligibility.isCachedSnapshot) {
+        if (prevCandle && nextCandle && Date.parse(nextCandle) < Date.parse(prevCandle)) {
           skippedStaleWrite = true;
         }
       } catch {
@@ -499,7 +499,7 @@ export function persistV7Evaluation(
         candle_timestamp, price, summary, details_json, created_at
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     );
-    for (const ev of evaluation.events) {
+    for (const ev of skippedStaleWrite ? [] : evaluation.events) {
       insertEvent.run(
         ev.eventKey,
         ev.symbol,
@@ -543,11 +543,7 @@ export function persistV7Evaluation(
         // Hard guard: replay/simulated entry candidates NEVER enter live alert delivery!
         if (a.isSimulated) continue;
         // Hard guard: entry alert MUST have riskValid === true, valid armingTime, watchOnlyIncomplete !== true, and EARLY_ENTRY status!
-        const entryArmingValid =
-          evaluation.activePlan !== null &&
-          !evaluation.activePlan.watchOnlyIncomplete &&
-          typeof evaluation.activePlan.armingTime === 'string' &&
-          Number.isFinite(Date.parse(evaluation.activePlan.armingTime));
+        const entryArmingValid = hasValidEntryTiming(evaluation.activePlan, evaluation.evaluatedAt);
         if (
           a.alertType === 'MARKETLENS_EARLY_ENTRY' &&
           (evaluation.status !== 'EARLY_ENTRY' ||
@@ -769,8 +765,11 @@ export function listV7AlertOutbox(
   }));
 }
 
-export function loadAllV7Evaluations(db: DatabaseSync): V7SymbolEvaluation[] {
-  const rows = db.prepare(`SELECT payload_json FROM v7_evaluations`).all() as Array<{
+export function loadAllV7Evaluations(db: DatabaseSync, positionsOnly = false): V7SymbolEvaluation[] {
+  const rows = db.prepare(positionsOnly
+    ? `SELECT payload_json FROM v7_evaluations WHERE dashboard_group = 'POSITIONS_AND_EXITS'
+       OR symbol IN (SELECT symbol FROM v6_research_positions WHERE status = 'OPEN')`
+    : 'SELECT payload_json FROM v7_evaluations').all() as Array<{
     payload_json: string;
   }>;
   const out: V7SymbolEvaluation[] = [];
@@ -860,7 +859,9 @@ export function publishFullV7Snapshot(
   try {
     const existing = loadPublishedV7Snapshot(db, universeId);
     if (existing) {
-      if (args.targetCandle < existing.targetCandle) {
+      const targetTime = Date.parse(args.targetCandle);
+      const priorTime = Date.parse(existing.targetCandle);
+      if (targetTime < priorTime) {
         db.exec('COMMIT');
         return {
           published: false,
@@ -869,7 +870,7 @@ export function publishFullV7Snapshot(
         };
       }
       if (
-        args.targetCandle === existing.targetCandle &&
+        targetTime === priorTime &&
         args.sourceStartedAt < existing.sourceStartedAt
       ) {
         db.exec('COMMIT');
@@ -984,64 +985,21 @@ export function publishMergedRetryV7Snapshot(
       };
     }
 
-    const retryRows = db
-      .prepare(
-        `SELECT instrument_id, symbol, processing_outcome, dashboard_group, status, setup_type,
-                early_opportunity_score, trend_strength, watch_eligible, trigger_eligible,
-                is_cached_snapshot, evaluated_at, payload_json
-         FROM v7_run_evaluations WHERE run_id = ?`
-      )
-      .all(args.retryRunId) as Array<Record<string, unknown>>;
-
-    if (retryRows.length === 0) {
-      db.exec('COMMIT');
-      return {
-        merged: false,
-        reason: 'Retry run produced zero evaluation rows; prior snapshot retained.',
-        publishedRunId: base.publishedRunId,
-        recoveredCount: 0,
-      };
-    }
-
-    // Compare against base published rows to count genuine recoveries / improvements
-    const baseOutcomeMap = new Map<string, { outcome: string; watch: number; trigger: number }>();
-    for (const r of db
-      .prepare(
-        `SELECT UPPER(instrument_id) as inst_id, processing_outcome, watch_eligible, trigger_eligible
-         FROM v7_run_evaluations WHERE run_id = ?`
-      )
-      .all(base.publishedRunId) as Array<{
-      inst_id: string;
-      processing_outcome: string;
-      watch_eligible: number;
-      trigger_eligible: number;
-    }>) {
-      baseOutcomeMap.set(r.inst_id, {
-        outcome: r.processing_outcome,
-        watch: Number(r.watch_eligible ?? 0),
-        trigger: Number(r.trigger_eligible ?? 0),
-      });
-    }
-
-    let recoveredCount = 0;
-    const retryIdsToReplace = new Set<string>();
-    for (const rr of retryRows) {
-      const key = String(rr.instrument_id).toUpperCase();
-      const prev = baseOutcomeMap.get(key);
-      const nextOutcome = String(rr.processing_outcome);
-      const nextWatch = Number(rr.watch_eligible ?? 0);
-      const nextTrigger = Number(rr.trigger_eligible ?? 0);
-      const improved =
-        !prev ||
-        (prev.outcome !== 'ANALYZED' && nextOutcome === 'ANALYZED') ||
-        nextWatch > prev.watch ||
-        nextTrigger > prev.trigger;
-      if (improved) {
-        recoveredCount++;
-        retryIdsToReplace.add(key);
-      }
-    }
-
+    // Select only genuine recoveries of frozen universe members. An external
+    // position may have been evaluated in either run but must never affect the counts.
+    const recovered = db.prepare(`
+      SELECT r.instrument_id
+      FROM v7_run_evaluations r
+      JOIN v7_run_evaluations b ON b.run_id = ? AND b.instrument_id = r.instrument_id
+      JOIN universe_membership_snapshot_rows m
+        ON m.snapshot_id = ? AND m.instrument_id = r.instrument_id AND m.disposition = 'ACCEPTED'
+      WHERE r.run_id = ? AND r.processing_outcome = 'ANALYZED'
+        AND (b.processing_outcome != 'ANALYZED'
+          OR r.watch_eligible > b.watch_eligible OR r.trigger_eligible > b.trigger_eligible
+          OR (json_extract(b.payload_json, '$.eligibility.watchOnlyMissingIntraday') = 1
+              AND json_extract(r.payload_json, '$.eligibility.watchOnlyMissingIntraday') = 0))
+    `).all(base.publishedRunId, base.membershipSnapshotId, args.retryRunId);
+    const recoveredCount = recovered.length;
     if (recoveredCount === 0) {
       db.exec('COMMIT');
       return {
@@ -1052,103 +1010,37 @@ export function publishMergedRetryV7Snapshot(
       };
     }
 
-    // Atomically mint a merged published snapshot run preserving all unchanged rows VERBATIM!
+    // Copy payloads within SQLite, without materializing every JSON blob in Node.
     const mergedRunId = `v7_pub_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
-    const baseEvalRows = db
-      .prepare(
-        `SELECT universe_id, membership_snapshot_id, target_candle, config_version,
-                instrument_id, symbol, processing_outcome, dashboard_group, status, setup_type,
-                early_opportunity_score, trend_strength, watch_eligible, trigger_eligible,
-                is_cached_snapshot, evaluated_at, payload_json
-         FROM v7_run_evaluations WHERE run_id = ?`
-      )
-      .all(base.publishedRunId) as Array<Record<string, unknown>>;
-
-    const insEval = db.prepare(
-      `INSERT INTO v7_run_evaluations (
+    const recoveredIds = JSON.stringify(recovered.map(row => row.instrument_id));
+    db.prepare(`
+      INSERT INTO v7_run_evaluations (
         run_id, universe_id, membership_snapshot_id, target_candle, config_version,
         instrument_id, symbol, processing_outcome, dashboard_group, status, setup_type,
         early_opportunity_score, trend_strength, watch_eligible, trigger_eligible,
         is_cached_snapshot, evaluated_at, payload_json
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-    );
+      )
+      SELECT ?, e.universe_id, e.membership_snapshot_id, e.target_candle, e.config_version,
+        e.instrument_id, e.symbol, e.processing_outcome, e.dashboard_group, e.status, e.setup_type,
+        e.early_opportunity_score, e.trend_strength, e.watch_eligible, e.trigger_eligible,
+        e.is_cached_snapshot, e.evaluated_at, e.payload_json
+      FROM universe_membership_snapshot_rows m
+      JOIN v7_run_evaluations e ON e.instrument_id = m.instrument_id
+        AND e.run_id = CASE WHEN m.instrument_id IN (SELECT value FROM json_each(?)) THEN ? ELSE ? END
+      WHERE m.snapshot_id = ? AND m.disposition = 'ACCEPTED'
+    `).run(mergedRunId, recoveredIds, args.retryRunId, base.publishedRunId, base.membershipSnapshotId);
 
-    const retryByKey = new Map<string, Record<string, unknown>>();
-    for (const rr of retryRows) {
-      retryByKey.set(String(rr.instrument_id).toUpperCase(), rr);
-    }
-
-    let analyzedCount = 0;
-    let blockedCount = 0;
-    let watchEligibleCount = 0;
-    let triggerEligibleCount = 0;
-    const writtenKeys = new Set<string>();
-
-    for (const br of baseEvalRows) {
-      const key = String(br.instrument_id).toUpperCase();
-      writtenKeys.add(key);
-      const src = retryIdsToReplace.has(key) ? (retryByKey.get(key) ?? br) : br;
-      const outcome = String(src.processing_outcome);
-      if (outcome === 'ANALYZED') analyzedCount++;
-      else blockedCount++;
-      if (Number(src.watch_eligible ?? 0) === 1) watchEligibleCount++;
-      if (Number(src.trigger_eligible ?? 0) === 1) triggerEligibleCount++;
-
-      insEval.run(
-        mergedRunId,
-        universeId,
-        base.membershipSnapshotId,
-        base.targetCandle,
-        base.configVersion,
-        String(src.instrument_id),
-        String(src.symbol),
-        outcome,
-        String(src.dashboard_group),
-        String(src.status),
-        String(src.setup_type),
-        Number(src.early_opportunity_score ?? 0),
-        Number(src.trend_strength ?? 0),
-        Number(src.watch_eligible ?? 0),
-        Number(src.trigger_eligible ?? 0),
-        Number(src.is_cached_snapshot ?? 0),
-        String(src.evaluated_at),
-        String(src.payload_json)
-      );
-    }
-
-    for (const rr of retryRows) {
-      const key = String(rr.instrument_id).toUpperCase();
-      if (writtenKeys.has(key)) continue;
-      writtenKeys.add(key);
-      const outcome = String(rr.processing_outcome);
-      if (outcome === 'ANALYZED') analyzedCount++;
-      else blockedCount++;
-      if (Number(rr.watch_eligible ?? 0) === 1) watchEligibleCount++;
-      if (Number(rr.trigger_eligible ?? 0) === 1) triggerEligibleCount++;
-
-      insEval.run(
-        mergedRunId,
-        universeId,
-        base.membershipSnapshotId,
-        base.targetCandle,
-        base.configVersion,
-        String(rr.instrument_id),
-        String(rr.symbol),
-        outcome,
-        String(rr.dashboard_group),
-        String(rr.status),
-        String(rr.setup_type),
-        Number(rr.early_opportunity_score ?? 0),
-        Number(rr.trend_strength ?? 0),
-        Number(rr.watch_eligible ?? 0),
-        Number(rr.trigger_eligible ?? 0),
-        Number(rr.is_cached_snapshot ?? 0),
-        String(rr.evaluated_at),
-        String(rr.payload_json)
-      );
-    }
-
-    const totalSymbols = Math.max(base.totalSymbols, writtenKeys.size);
+    const counts = db.prepare(`
+      SELECT COUNT(*) AS total, SUM(processing_outcome = 'ANALYZED') AS analyzed,
+             SUM(watch_eligible) AS watch, SUM(trigger_eligible) AS eligible
+      FROM v7_run_evaluations WHERE run_id = ?
+    `).get(mergedRunId)!;
+    const totalSymbols = Number(counts.total);
+    if (totalSymbols !== base.totalSymbols) throw new Error('Incomplete merge of frozen universe.');
+    const analyzedCount = Number(counts.analyzed);
+    const blockedCount = totalSymbols - analyzedCount;
+    const watchEligibleCount = Number(counts.watch);
+    const triggerEligibleCount = Number(counts.eligible);
     const mergedStatus = blockedCount > 0 ? 'COMPLETED_WITH_ERRORS' : 'COMPLETED';
     db.prepare(
       `INSERT INTO v7_scan_runs (
@@ -1305,7 +1197,7 @@ export function loadScopedV7Evaluations(
                 COALESCE(i.company_name, r.company_name, r.canonical_symbol) as company_name,
                 COALESCE(i.sector, r.industry) as sector
          FROM universe_membership_snapshot_rows r
-         LEFT JOIN instruments i ON UPPER(i.id) = UPPER(r.instrument_id)
+         LEFT JOIN instruments i ON i.id = r.instrument_id
          WHERE r.snapshot_id = ? AND r.disposition = 'ACCEPTED' AND r.instrument_id IS NOT NULL
          ORDER BY r.canonical_symbol ASC`
       )
@@ -1367,7 +1259,7 @@ export function loadScopedV7Evaluations(
                   COALESCE(i.company_name, REPLACE(m.instrument_id, 'NSE:', '')) as company_name,
                   i.sector
            FROM universe_memberships m
-           LEFT JOIN instruments i ON UPPER(i.id) = UPPER(m.instrument_id)
+           LEFT JOIN instruments i ON i.id = m.instrument_id
            WHERE m.universe_id = ?
            ORDER BY symbol ASC`
         )
@@ -1608,16 +1500,17 @@ export function loadLatestV7SyncProgress(
 export function getV7CoverageSummary(
   db: DatabaseSync,
   limitDiagnostics = 600,
-  scope?: { universeId?: string; runId?: string | null; membershipSnapshotId?: string | null }
+  scope?: { universeId?: string; runId?: string | null; membershipSnapshotId?: string | null },
+  loaded?: ReturnType<typeof loadScopedV7Evaluations>
 ): V7CoverageSummary {
   const universeId = scope?.universeId?.trim().toUpperCase();
-  const scoped = universeId
+  const scoped = loaded ?? (universeId
     ? loadScopedV7Evaluations(db, {
         universeId,
         runId: scope?.runId ?? null,
         membershipSnapshotId: scope?.membershipSnapshotId ?? null,
       })
-    : null;
+    : null);
 
   const failureCounts: Record<V7FailureCategory, number> = {
     OK: 0,
@@ -1652,7 +1545,6 @@ export function getV7CoverageSummary(
 
   if (scoped) {
     totalSymbols = scoped.membershipCount;
-    const memberIds = new Set(scoped.rows.map((r) => r.instrumentId.toUpperCase()));
 
     for (const r of scoped.rows) {
       if (r.processingOutcome === 'PENDING' || r.processingOutcome === 'AWAITING_DATA') {
@@ -1674,45 +1566,23 @@ export function getV7CoverageSummary(
       }
     }
 
-    if (memberIds.size > 0) {
-      const diagRows = db
-        .prepare(
-          `SELECT instrument_id, symbol, timeframe, bars_available, bars_required,
-                  expected_timestamp, received_timestamp, provider, failure_category,
-                  failure_detail, lag_trading_slots, last_sync_attempt_at, last_sync_success_at
-           FROM v7_coverage_diagnostics
-           ORDER BY CASE failure_category WHEN 'OK' THEN 1 ELSE 0 END ASC, symbol ASC, timeframe ASC`
-        )
-        .all() as Array<Record<string, unknown>>;
-
-      for (const r of diagRows) {
-        if (!memberIds.has(String(r.instrument_id).toUpperCase())) continue;
-        const cat = String(r.failure_category) as V7FailureCategory;
+    // Global diagnostics may belong to a different scan, including a later
+    // single-symbol refresh. Read the diagnostics frozen into the selected rows.
+    for (const row of scoped.rows) {
+      const frames = row.evaluation?.eligibility.timeframes;
+      if (!frames) continue;
+      for (const diagnostic of Object.values(frames)) {
+        const cat = diagnostic.failureCategory;
         if (cat in failureCounts) failureCounts[cat]++;
-        const sym = String(r.symbol);
-        if (cat === 'DELAYED') symbolDelayed.add(sym);
-        if (cat === 'STALE') symbolStale.add(sym);
-        if (cat === 'NEWLY_LISTED') symbolNew.add(sym);
-
-        if (diagnostics.length < limitDiagnostics) {
-          diagnostics.push({
-            instrumentId: String(r.instrument_id),
-            symbol: sym,
-            timeframe: String(r.timeframe) as V7CoverageDiagnostic['timeframe'],
-            barsAvailable: Number(r.bars_available),
-            barsRequired: Number(r.bars_required),
-            expectedTimestamp: r.expected_timestamp ? String(r.expected_timestamp) : null,
-            receivedTimestamp: r.received_timestamp ? String(r.received_timestamp) : null,
-            provider: r.provider ? String(r.provider) : null,
-            failureCategory: cat,
-            failureDetail: r.failure_detail ? String(r.failure_detail) : null,
-            lagTradingSlots: Number(r.lag_trading_slots ?? 0),
-            lastSyncAttemptAt: r.last_sync_attempt_at ? String(r.last_sync_attempt_at) : null,
-            lastSyncSuccessAt: r.last_sync_success_at ? String(r.last_sync_success_at) : null,
-          });
-        }
+        if (cat === 'DELAYED') symbolDelayed.add(row.symbol);
+        if (cat === 'STALE') symbolStale.add(row.symbol);
+        if (cat === 'NEWLY_LISTED') symbolNew.add(row.symbol);
+        if (limitDiagnostics > 0) diagnostics.push(diagnostic);
       }
     }
+    diagnostics.sort((a, b) => Number(a.failureCategory === 'OK') - Number(b.failureCategory === 'OK') ||
+      a.symbol.localeCompare(b.symbol) || a.timeframe.localeCompare(b.timeframe));
+    diagnostics.splice(Math.max(0, limitDiagnostics));
   } else {
     const evalCounts = db
       .prepare(

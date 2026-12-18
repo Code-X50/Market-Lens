@@ -1,4 +1,27 @@
-# MarketLens V7.1 Repair Status
+# MarketLens V7.2 follow-up audit
+
+Reviewed GitHub main at `03166e5`. This section supersedes earlier verification claims below. All market-data and storage checks used isolated database copies. The live entry delivery switch remained off.
+
+| Area | Evidence |
+| --- | --- |
+| Installation and build | The frozen Bun install, TypeScript check, production build and 86 tests passed on Node 24.22.3. Initial JavaScript decreased from 530.13 KB to 310.79 KB with on-demand page loading. |
+| Real market scan | The official file had 500 rows. The existing equity filter excluded BAGMANE, BIRET and EMBASSY (series RR). Yahoo supplied 355,505 daily and 258,365 intraday candles across the 497 accepted symbols. A complete scan analyzed 488, blocked nine and left zero pending. |
+| Coverage | BHARATCOAL, CLEANMAX, CMPDI, FRACTAL, ICICIAMC, VAML, VEDPOWER, VISL and VOGL had 129–246 daily bars. All fell short of 252. Their listing dates were unverified. |
+| Retry integrity | Retrying the nine preserved the snapshot ID and checksum of all 488 analyzed payloads. Another scan of the same completed slot skipped all 497 daily downloads. The synthetic 500-stock test recovered 470 → 480 → 500 analyzed without losing prior rows. |
+| Scheduling and storage | Tests cover the publication delay, closing-candle setting, resume scope checks, empty retries, lease ownership and rollback after an injected evaluation write failure. A manual retry can recover a scheduled slot. |
+| Replay | The dated ANANDRATHI run verified 756 daily bars and full 30-minute session coverage for December 17, 2026. The first crossing failed. Replay emitted zero live alerts. Trade simulation checks executable fill times, missing bars, gaps, fees and pre-entry price moves. |
+| Browser | Headless Chromium at 1440×900 and 390×844 passed login, dashboard, scanner, search, stock details, watchlist add/remove and settings. A filtered CSV downloaded exactly one matching stock on each viewport. |
+| Migration | Temporary PostgreSQL 17.12 passed execute and verify-only checks on a 623,129-row inventory including the published scan. The two databases maintain separate schema histories. Changing one target company name failed verification with identical row counts. |
+
+## Limits of verification
+
+The configured PostgreSQL endpoint refused a connection. The application still serves requests from SQLite. A live provider check verified Yahoo and TejHQ. DataCedar returned incomplete raw observations for an adjusted intraday sample, and IndianAPI returned HTTP 404 for the RELIANCE intraday request. EODHD and Alpha Vantage returned no usable sample rows. BharatStock remains unconnected. Fallback routing also has deterministic tests with simulated responses.
+
+TradingView equivalence, continuous operation on the deployed host, and external entry delivery have not been verified. The replay and scanner checks do not establish profitability.
+
+---
+
+## Archived V7.1 repair record
 
 **Audited Baseline Reference**: `Code-X50/Market-Lens` (`d937fe4d234fae2169aac414489426d53c6b863c`)
 **Runtime Verified**: Node `v22.24.0`, Bun `1.4.5`, Vite `8.4.4`, TypeScript `7.0.2`
@@ -130,10 +153,4 @@
   - GitHub revision comparison (`Code-X50/Market-Lens@d3f5c055620acb2d74a4f44e582fb4c16bb8f214`): **UNVERIFIED** (no `.git`/GitHub access in container).
   - Live PostgreSQL server (`DB_BACKEND=postgres`): **UNVERIFIED** (no local PostgreSQL service; fails closed cleanly without blank fallback).
   - Live paid provider API keys: **UNVERIFIED / UNCONNECTED**.
-- **Remaining**: None (all 6 V7.2 stages complete).
-
-
-
-
-
-
+- The follow-up audit above supersedes this earlier completion assessment.

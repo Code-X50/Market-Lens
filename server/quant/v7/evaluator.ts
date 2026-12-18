@@ -27,14 +27,13 @@ import type {
   MarketCandle,
   V6ResearchPosition,
 } from '../../types.ts';
-import { addNseTradingDays, getIstNowAt, isNseTradingDay } from '../../jobs/calendar.ts';
+import { addNseTradingDays, getIstNowAt, getSession30mSlotsForDate } from '../../jobs/calendar.ts';
 import { atr, ema, sma } from '../primitives/pine.ts';
 import {
   aggregate30mToNse2h,
   aggregateBenchmarkDailyToWeekly,
   aggregateDailyToWeekly,
 } from '../sessionMTF.ts';
-import { istDateTimeToUtcMs } from '../session1h.ts';
 import { DEFAULT_OAT_PARAMS, evaluateOatMinervini } from '../indicators/oatMinervini.ts';
 import {
   DEFAULT_LUXALGO_SR_PARAMS,
@@ -96,6 +95,7 @@ export interface EvaluateV7SymbolInput {
   now?: Date;
   isCachedSnapshot?: boolean;
   isHistoricalHydration?: boolean;
+  includeShortenedClosingCandle?: boolean;
   isReplayMode?: boolean;
   enforceAvailabilityTimestamps?: boolean;
   recipient?: string;
@@ -111,21 +111,15 @@ export interface EvaluateV7SymbolInput {
   };
 }
 
-const NSE_30M_SLOTS_IST: ReadonlyArray<{ start: string; end: string; dur: number }> = [
-  { start: '09:15', end: '09:45', dur: 30 },
-  { start: '09:45', end: '10:15', dur: 30 },
-  { start: '10:15', end: '10:45', dur: 30 },
-  { start: '10:45', end: '11:15', dur: 30 },
-  { start: '11:15', end: '11:45', dur: 30 },
-  { start: '11:45', end: '12:15', dur: 30 },
-  { start: '12:15', end: '12:45', dur: 30 },
-  { start: '12:45', end: '13:15', dur: 30 },
-  { start: '13:15', end: '13:45', dur: 30 },
-  { start: '13:45', end: '14:15', dur: 30 },
-  { start: '14:15', end: '14:45', dur: 30 },
-  { start: '14:45', end: '15:15', dur: 30 },
-  { start: '15:15', end: '15:30', dur: 15 },
-];
+// The same chronology must hold on a rerun, in the outbox and at delivery.
+export function hasValidEntryTiming(plan: V7SetupPlan | null, asOf: string): boolean {
+  if (!plan || plan.status !== 'TRIGGERED' || plan.watchOnlyIncomplete !== false) return false;
+  const created = Date.parse(plan.createdAt);
+  const armed = Date.parse(plan.armingTime ?? '');
+  const start = Date.parse(plan.triggerCandleStart ?? '');
+  const triggered = Date.parse(plan.triggeredAt ?? '');
+  return created <= armed && armed <= start && start <= triggered && triggered <= Date.parse(asOf);
+}
 
 export const STATUS_PRECEDENCE: Record<V7Status, number> = {
   POSITION_EXIT_ALERT: 1,
@@ -259,7 +253,7 @@ function filterCausalCandles(args: {
  * Counts expected NSE 30M candle slots between two timestamps (inclusive of start, exclusive/inclusive as specified)
  * to detect missed intervening bars even when the latest bar exists.
  */
-function listExpectedNse30mSlotStarts(fromMs: number, toMs: number): string[] {
+function listExpectedNse30mSlotStarts(fromMs: number, toMs: number, includeShort: boolean): string[] {
   if (!Number.isFinite(fromMs) || !Number.isFinite(toMs) || fromMs > toMs) return [];
   const startDate = getIstNowAt(new Date(fromMs)).date;
   const endDate = getIstNowAt(new Date(toMs)).date;
@@ -271,14 +265,8 @@ function listExpectedNse30mSlotStarts(fromMs: number, toMs: number): string[] {
   while (cursor <= endLimit && safety < 25) {
     safety++;
     const sessionDate = cursor.toISOString().slice(0, 10);
-    if (isNseTradingDay(sessionDate)) {
-      for (const slot of NSE_30M_SLOTS_IST) {
-        const slotStartMs = istDateTimeToUtcMs(sessionDate, slot.start);
-        const slotEndMs = istDateTimeToUtcMs(sessionDate, slot.end);
-        if (slotStartMs >= fromMs && slotEndMs <= toMs) {
-          expected.push(new Date(slotStartMs).toISOString());
-        }
-      }
+    for (const slot of getSession30mSlotsForDate(sessionDate, includeShort)) {
+      if (slot.startMs >= fromMs && slot.endMs <= toMs) expected.push(slot.candleStart);
     }
     cursor.setUTCDate(cursor.getUTCDate() + 1);
   }
@@ -490,7 +478,7 @@ export function computePreDecisionRisk(input: PreDecisionRiskInput): {
 
 /**
  * Delivery-time revalidation gate.
- * Revalidates a live entry candidate against a current quote (when available), expiry,
+ * Revalidates a live entry candidate against a required current quote, expiry,
  * resistance gap, invalidation breach, maxAllowedEntryPrice, and delivery latency.
  */
 export function revalidateEntryAtDelivery(args: {
@@ -517,12 +505,9 @@ export function revalidateEntryAtDelivery(args: {
   if (!evaluation.activePlan || evaluation.activePlan.status !== 'TRIGGERED') {
     reasons.push('No live TRIGGERED setup plan attached.');
   } else {
-    if (evaluation.activePlan.watchOnlyIncomplete) {
-      reasons.push('Setup plan is watch-only incomplete (daily placeholder trigger).');
-    }
-    const armingMs = evaluation.activePlan.armingTime ? Date.parse(evaluation.activePlan.armingTime) : NaN;
-    if (!Number.isFinite(armingMs)) {
-      reasons.push('Setup plan lacks a valid armingTime.');
+    if (!hasValidEntryTiming(evaluation.activePlan, evaluation.evaluatedAt) ||
+        !Number.isFinite(now.getTime()) || Date.parse(evaluation.evaluatedAt) > now.getTime()) {
+      reasons.push('Missing or inconsistent setup creation, arming or trigger time.');
     }
     const ist = getIstNowAt(now);
     if (ist.date > evaluation.activePlan.expiresAfterSession) {
@@ -534,10 +519,15 @@ export function revalidateEntryAtDelivery(args: {
         reasons.push(`Delivery lag (${Math.round(lagMs / 60_000)}m) exceeded maximum threshold.`);
       }
     }
-    if (currentQuotePrice !== null && currentQuotePrice !== undefined) {
+    if (currentQuotePrice === null || currentQuotePrice === undefined) {
+      reasons.push('No current quote available for entry revalidation.');
+    } else {
       if (!Number.isFinite(currentQuotePrice) || currentQuotePrice <= 0) {
         reasons.push('Current quote is invalid.');
       } else {
+        if (tickLte(currentQuotePrice, evaluation.activePlan.nextTriggerLevel)) {
+          reasons.push('Current quote is no longer above the entry trigger.');
+        }
         if (tickLte(currentQuotePrice, evaluation.activePlan.invalidationLevel)) {
           reasons.push(
             `Current quote (₹${currentQuotePrice.toFixed(2)}) breached invalidation ₹${evaluation.activePlan.invalidationLevel.toFixed(2)}.`
@@ -779,6 +769,7 @@ export function evaluateV7Symbol(input: EvaluateV7SymbolInput): V7SymbolEvaluati
   const isCached = Boolean(input.isCachedSnapshot);
   const isReplay = Boolean(input.isReplayMode);
   const isHydration = Boolean(input.isHistoricalHydration);
+  const includeShort = input.includeShortenedClosingCandle ?? true;
   const configVersion = input.configVersion ?? 1;
   const recipient = input.recipient ?? 'default';
 
@@ -786,7 +777,7 @@ export function evaluateV7Symbol(input: EvaluateV7SymbolInput): V7SymbolEvaluati
   const { daily, intraday30m, benchmark, excludedNonFinal30m, excludedFutureAvailable30m } =
     filterCausalCandles({
       candles1d: input.candles1d,
-      candles30m: input.candles30m,
+      candles30m: includeShort ? input.candles30m : input.candles30m.filter(bar => !bar.isSessionPartial),
       benchmarkDaily: input.benchmarkDaily,
       now,
       enforceAvailabilityTimestamps: input.enforceAvailabilityTimestamps,
@@ -798,7 +789,7 @@ export function evaluateV7Symbol(input: EvaluateV7SymbolInput): V7SymbolEvaluati
     now,
     excludeIncompleteCurrentWeek: true,
   });
-  const agg2h = aggregate30mToNse2h(intraday30m, { nowMs });
+  const agg2h = aggregate30mToNse2h(intraday30m, { nowMs, includeShortenedClosingCandle: includeShort });
   const candles2h = agg2h.candles;
 
   // 3. Per-timeframe coverage diagnostics & eligibility (Watch vs Trigger separated)
@@ -815,6 +806,7 @@ export function evaluateV7Symbol(input: EvaluateV7SymbolInput): V7SymbolEvaluati
     isCachedSnapshot: isCached,
     isReplayMode: isReplay,
     isHistoricalHydration: isHydration,
+    includeShortenedClosingCandle: includeShort,
     listingDate: input.listingDate ?? null,
     excludedNonFinal30m,
     excludedFutureAvailable30m,
@@ -1449,13 +1441,7 @@ export function evaluateV7Symbol(input: EvaluateV7SymbolInput): V7SymbolEvaluati
         nextActionText = `Reached main resistance ₹${activePlan.mainPivot.toFixed(2)} after earlier trigger.`;
       } else if (latest30m && trigStart && latest30m.candleStart === trigStart) {
         // Exact same candle rerun — verify arming invariants & risk before remaining EARLY_ENTRY
-        const armingMsRerun = activePlan.armingTime ? Date.parse(activePlan.armingTime) : NaN;
-        const trigStartMs = Date.parse(trigStart);
-        const armingValidForRerun =
-          !activePlan.watchOnlyIncomplete &&
-          Number.isFinite(armingMsRerun) &&
-          Number.isFinite(trigStartMs) &&
-          trigStartMs >= armingMsRerun;
+        const armingValidForRerun = hasValidEntryTiming(activePlan, nowIso);
 
         const rerunRisk = computePreDecisionRisk({
           candidatePrice: activePlan.triggeredPrice ?? latest30m.close,
@@ -1524,7 +1510,7 @@ export function evaluateV7Symbol(input: EvaluateV7SymbolInput): V7SymbolEvaluati
       // Never guess armingTime from createdAt. If watchOnlyIncomplete and adequate 30M bars have now
       // arrived, re-arm ONCE using the last 3 completed 30M bars and record armingTime = nowIso
       // (so no already-elapsed bar can trigger an entry on the arming scan).
-      const initialWatchOnly = Boolean(activePlan.watchOnlyIncomplete);
+      const initialWatchOnly = activePlan.watchOnlyIncomplete !== false;
       const rawArmingMs = activePlan.armingTime ? Date.parse(activePlan.armingTime) : NaN;
       let armingMs =
         Number.isFinite(rawArmingMs) && Number.isFinite(planCreatedMs)
@@ -1533,7 +1519,7 @@ export function evaluateV7Symbol(input: EvaluateV7SymbolInput): V7SymbolEvaluati
       let canEvaluateCrossing =
         !initialWatchOnly &&
         Number.isFinite(rawArmingMs) &&
-        (!Number.isFinite(planCreatedMs) || rawArmingMs >= planCreatedMs);
+        Number.isFinite(planCreatedMs) && rawArmingMs >= planCreatedMs;
 
       if (initialWatchOnly) {
         blockers.push(
@@ -1568,7 +1554,7 @@ export function evaluateV7Symbol(input: EvaluateV7SymbolInput): V7SymbolEvaluati
       let hasMissingInterveningSlots = false;
       if (canEvaluateCrossing && latest30m && Number.isFinite(armingMs)) {
         const latestEndMs = getCandleEndMs(latest30m);
-        const expectedStarts = listExpectedNse30mSlotStarts(armingMs, latestEndMs);
+        const expectedStarts = listExpectedNse30mSlotStarts(armingMs, latestEndMs, includeShort);
         const presentStarts = new Set(candidateBars.map((b) => b.candleStart));
         const missingStarts = expectedStarts.filter((s) => !presentStarts.has(s));
         if (missingStarts.length > 0) {

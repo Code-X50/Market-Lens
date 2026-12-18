@@ -1,11 +1,10 @@
 import { MARKET_CONFIG, type Nse30mSlot } from '../config/market.ts';
-import { isDailyCandleFinalAt } from '../jobs/calendar.ts';
+import { getSession30mSlotsForDate, isDailyCandleFinalAt } from '../jobs/calendar.ts';
 import {
   formatIstSessionDate,
   matchNse1hSlotFromStartMs,
   type Nse1hSlot,
 } from '../quant/session1h.ts';
-import { matchNse30mSlotFromStartMs } from '../quant/session30m.ts';
 import type { AdjustmentMode, BenchmarkCandle, DailyCandle, MarketCandle } from '../types.ts';
 import {
   fetchWithTimeoutAndBackoff,
@@ -89,6 +88,7 @@ export class YahooFinanceProvider implements MarketDataProvider {
 
   private enabledOverride: boolean | null = null;
   private cooldownUntilMs = 0;
+  private nextRequestMs = 0;
   private last429At: string | null = null;
   private lastSuccessAt: string | null = null;
   private lastVerifiedCandle: string | null = null;
@@ -169,9 +169,15 @@ export class YahooFinanceProvider implements MarketDataProvider {
       return { data: (await existingFlight) as YahooChartResponse, elapsedMs: 0 };
     }
 
-    const startedAt = Date.now();
+    // Reserve a start time before yielding so concurrent workers share the same budget.
+    const now = Date.now();
+    const startAt = Math.max(now, this.nextRequestMs);
+    this.nextRequestMs = startAt + Math.ceil(60_000 / this.capabilities.requestsPerMinute!);
     const run = (async () => {
-      this.requestTimestamps.push(Date.now());
+      if (startAt > now) await new Promise(resolve => setTimeout(resolve, startAt - now));
+      this.assertReady();
+      const startedAt = Date.now();
+      this.requestTimestamps.push(startedAt);
       let res: Response;
       try {
         res = await fetchWithTimeoutAndBackoff(
@@ -234,7 +240,7 @@ export class YahooFinanceProvider implements MarketDataProvider {
     this.inFlight.set(cacheKey, run);
     try {
       const data = await run;
-      return { data, elapsedMs: Math.max(0, Date.now() - startedAt) };
+      return { data, elapsedMs: Math.max(0, Date.now() - startAt) };
     } finally {
       this.inFlight.delete(cacheKey);
     }
@@ -279,7 +285,8 @@ export class YahooFinanceProvider implements MarketDataProvider {
     const quote = result.indicators?.quote?.[0];
     if (!quote) return [];
 
-    const nowMs = Date.now();
+    const nowMs = Math.min(Date.now(), toMs);
+    const sessions = new Map<string, Nse30mSlot[]>();
     const dedup = new Map<
       string,
       { slot: Nse30mSlot; open: number; high: number; low: number; close: number; volume: number }
@@ -311,7 +318,11 @@ export class YahooFinanceProvider implements MarketDataProvider {
       }
 
       const startMs = tsSec * 1000;
-      const slot = matchNse30mSlotFromStartMs(startMs, includeShortenedClosingCandle);
+      const session = formatIstSessionDate(startMs);
+      if (!sessions.has(session)) {
+        sessions.set(session, getSession30mSlotsForDate(session, includeShortenedClosingCandle));
+      }
+      const slot = sessions.get(session)!.find(s => Math.abs(s.startMs - startMs) <= 60_000);
       // Strictly reject Yahoo's trailing 15:30 tick, non-session points, and open/in-progress candles
       if (!slot || slot.endMs > nowMs) continue;
 

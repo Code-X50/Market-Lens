@@ -18,7 +18,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { createSafeSqliteBackup, getDbPath } from '../server/database/db.ts';
+import { createSafeSqliteBackup } from '../server/database/db.ts';
 import {
   checkPgHealth,
   getPgPool,
@@ -38,12 +38,15 @@ export const MIGRATION_TABLE_ORDER = [
   'app_settings',
   'watchlists',
   'data_sources',
+  'provider_telemetry',
+  'historical_import_jobs',
   'indicator_configurations',
   'ranking_configurations',
   'v7_parameters',
   'daily_candles',
   'market_candles',
   'benchmark_candles',
+  'benchmark_market_candles',
   'sync_watermarks',
   'v6_research_positions',
   'v6_trade_events',
@@ -56,6 +59,7 @@ export const MIGRATION_TABLE_ORDER = [
   'v7_scan_runs',
   'v7_scan_work_items',
   'v7_run_evaluations',
+  'v7_published_snapshots',
   'v7_sync_jobs',
   'v7_scheduler_heartbeats',
 ] as const;
@@ -161,14 +165,25 @@ export async function runSqliteToPostgresMigration(options: {
     throw new Error(`SQLite database not found at ${resolvedSqlite}`);
   }
 
-  const db = new DatabaseSync(resolvedSqlite);
+  const source = new DatabaseSync(resolvedSqlite, { readOnly: true });
+  let db = source;
+  if (options.mode === 'verify-only') source.exec('BEGIN');
   const existingTables = listSqliteTables(db);
-  const tables = MIGRATION_TABLE_ORDER.map((t) => inspectSqliteTable(db, t, existingTables));
-  const totalSqliteRows = tables.reduce((acc, t) => acc + t.sqliteRowCount, 0);
+  if (options.mode !== 'dry-run' && (!existingTables.has('instruments') || !existingTables.has('v7_scan_runs'))) {
+    source.close();
+    throw new Error('Expected a MarketLens V7 SQLite source. Refusing to copy or verify an unrelated database.');
+  }
+  let tables = MIGRATION_TABLE_ORDER.map((t) => inspectSqliteTable(db, t, existingTables));
+  let totalSqliteRows = tables.reduce((acc, t) => acc + t.sqliteRowCount, 0);
 
   const dbUrl = (options.databaseUrl ?? process.env.DATABASE_URL ?? '').trim();
   const redactedUrl = redactPostgresUrl(dbUrl);
   const notes: string[] = [];
+  const inventory = new Set<string>(MIGRATION_TABLE_ORDER);
+  const excluded = [...existingTables].filter(table => !inventory.has(table) && !table.startsWith('sqlite_'));
+  if (excluded.length) {
+    notes.push(`Outside the V7 copy and verification scope (preserved in SQLite): ${excluded.join(', ')}.`);
+  }
   let backupPath: string | null = null;
   let backupBytes: number | null = null;
   let appliedPgMigrations: number[] = [];
@@ -240,32 +255,63 @@ export async function runSqliteToPostgresMigration(options: {
         backupBytes = backup.bytes;
         notes.push(`Created WAL-consistent SQLite backup (${backup.bytes} bytes).`);
 
+        // Copy and verify the exact backed-up image even if the live source keeps changing.
+        db = new DatabaseSync(backup.path, { readOnly: true });
+        tables = MIGRATION_TABLE_ORDER.map(t => inspectSqliteTable(db, t, existingTables));
+        totalSqliteRows = tables.reduce((sum, table) => sum + table.sqliteRowCount, 0);
         const mig = await runPgMigrations(pool);
         appliedPgMigrations = mig.appliedVersions;
+      }
 
+      if (options.mode !== 'dry-run') {
+        // Verification stages source rows in transaction-scoped temporary tables only.
         await withPgTransaction(pool, async (client) => {
           for (const inv of tables) {
-            if (!inv.existsInSqlite || inv.sqliteRowCount === 0) continue;
+            // PostgreSQL owns its own migration history.
+            if (!inv.existsInSqlite || inv.table === 'schema_migrations') continue;
             const sqliteCols = getSqliteColumns(db, inv.table);
-            const pgColsRes = await client.query<{ column_name: string }>(
-              `SELECT column_name FROM information_schema.columns WHERE table_schema = 'public' AND table_name = $1`,
-              [inv.table]
+            const pgCols = await client.query<{ column_name: string; column_default: string | null }>(
+              `SELECT column_name, column_default FROM information_schema.columns
+               WHERE table_schema = current_schema() AND table_name = $1`, [inv.table]
             );
-            const pgColSet = new Set(pgColsRes.rows.map((r) => r.column_name));
-            const commonCols = sqliteCols.filter((c) => pgColSet.has(c));
-            if (commonCols.length === 0) continue;
-
-            const rows = db
-              .prepare(`SELECT ${commonCols.map((c) => `"${c}"`).join(', ')} FROM "${inv.table}"`)
-              .all() as Array<Record<string, unknown>>;
-
-            const colList = commonCols.map((c) => `"${c}"`).join(', ');
-            const placeholders = commonCols.map((_, idx) => `$${idx + 1}`).join(', ');
-            const insertSql = `INSERT INTO "${inv.table}" (${colList}) VALUES (${placeholders}) ON CONFLICT DO NOTHING`;
-
-            for (const row of rows) {
-              const vals = commonCols.map((c) => row[c] ?? null);
-              await client.query(insertSql, vals);
+            const pgNames = new Set(pgCols.rows.map(r => r.column_name));
+            // PostgreSQL uses the natural candle keys instead of SQLite's synthetic row IDs.
+            const columns = sqliteCols.filter(c => !(c === 'id' && inv.table.endsWith('_candles')));
+            if (!columns.length || columns.some(c => !pgNames.has(c))) {
+              throw new Error(`Incompatible PostgreSQL schema for ${inv.table}.`);
+            }
+            const colList = columns.map(c => `"${c}"`).join(', ');
+            const table = `"${inv.table}"`;
+            const stage = `"stage_${inv.table}"`;
+            await client.query(`CREATE TEMP TABLE ${stage} ON COMMIT DROP AS SELECT ${colList} FROM ${table} WITH NO DATA`);
+            const rows = db.prepare(`SELECT ${colList} FROM ${table}`);
+            const values: unknown[] = [];
+            const placeholders: string[] = [];
+            const flush = async () => {
+              if (!values.length) return;
+              await client.query(`INSERT INTO ${stage} VALUES ${placeholders.join(',')}`, values);
+              values.length = placeholders.length = 0;
+            };
+            for (const row of rows.iterate()) {
+              placeholders.push('(' + columns.map(c => '$' + values.push(row[c] ?? null)).join(',') + ')');
+              if (placeholders.length === 250) await flush();
+            }
+            await flush();
+            if (options.mode === 'execute') {
+              await client.query(`INSERT INTO ${table} (${colList}) SELECT * FROM ${stage} ON CONFLICT DO NOTHING`);
+            }
+            const check = await client.query(
+              `SELECT 1 FROM ((SELECT * FROM ${stage} EXCEPT ALL SELECT ${colList} FROM ${table})
+                UNION ALL (SELECT ${colList} FROM ${table} EXCEPT ALL SELECT * FROM ${stage})) diff LIMIT 1`
+            );
+            if (check.rowCount) throw new Error(`Conflicting target data in ${inv.table}. Copy rolled back.`);
+            const serial = pgCols.rows.find(c => c.column_default?.startsWith('nextval('));
+            if (options.mode === 'execute' && serial && inv.sqliteRowCount) {
+              const col = serial.column_name;
+              await client.query(
+                `SELECT setval(pg_get_serial_sequence($1, $2), MAX("${col}"), true) FROM ${table}`,
+                [inv.table, col]
+              );
             }
           }
         });
@@ -280,7 +326,8 @@ export async function runSqliteToPostgresMigration(options: {
           inv.pgRowCount = Number(r.rows[0]?.c ?? 0);
           inv.rowCountMatch = inv.pgRowCount === inv.sqliteRowCount;
           pgSum += inv.pgRowCount;
-          if (!inv.rowCountMatch) allMatch = false;
+          // SQLite and PostgreSQL keep independent schema version histories.
+          if (inv.table !== 'schema_migrations' && !inv.rowCountMatch) allMatch = false;
         } catch {
           inv.pgRowCount = null;
           inv.rowCountMatch = null;
@@ -288,12 +335,13 @@ export async function runSqliteToPostgresMigration(options: {
         }
       }
       totalPgRows = pgSum;
-      livePostgresVerification = allMatch ? 'VERIFIED' : options.mode === 'dry-run' ? 'UNVERIFIED' : 'FAILED';
+      livePostgresVerification = options.mode === 'dry-run' ? 'UNVERIFIED' : allMatch ? 'VERIFIED' : 'FAILED';
     } finally {
       await pool.end().catch(() => {});
     }
   } finally {
-    db.close();
+    if (db !== source) db.close();
+    source.close();
   }
 
   return {
@@ -320,7 +368,7 @@ function parseCliArgs(argv: string[]): {
   asJson: boolean;
 } {
   let mode: 'dry-run' | 'execute' | 'verify-only' = 'dry-run';
-  let sqlitePath = getDbPath();
+  let sqlitePath = process.env.SQLITE_PATH || './data/marketlens.db';
   let backupDir: string | undefined;
   let asJson = false;
 
@@ -344,6 +392,9 @@ if (isDirectRun) {
   const args = parseCliArgs(process.argv.slice(2));
   runSqliteToPostgresMigration(args)
     .then((report) => {
+      if (args.mode !== 'dry-run' && report.livePostgresVerification !== 'VERIFIED') {
+        process.exitCode = 1;
+      }
       if (args.asJson) {
         console.log(JSON.stringify(report, null, 2));
       } else {

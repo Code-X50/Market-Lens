@@ -732,31 +732,20 @@ export function getDb(): DatabaseSync {
   // If copy fails, preserve all originals, clean up only any incomplete destination file, and abort initialization.
   const legacyRootDb = path.resolve('./marketlens.db');
   if (!process.env.SQLITE_PATH && !fs.existsSync(dbPath) && fs.existsSync(legacyRootDb)) {
-    const createdDestFiles: string[] = [];
+    const legacy = new DatabaseSync(legacyRootDb, { readOnly: true });
+    const staged = `${dbPath}.import-${process.pid}-${Date.now()}`;
     try {
-      fs.copyFileSync(legacyRootDb, dbPath);
-      createdDestFiles.push(dbPath);
-      if (fs.existsSync(`${legacyRootDb}-wal`)) {
-        fs.copyFileSync(`${legacyRootDb}-wal`, `${dbPath}-wal`);
-        createdDestFiles.push(`${dbPath}-wal`);
-      }
-      if (fs.existsSync(`${legacyRootDb}-shm`)) {
-        fs.copyFileSync(`${legacyRootDb}-shm`, `${dbPath}-shm`);
-        createdDestFiles.push(`${dbPath}-shm`);
-      }
+      createSafeSqliteBackup(legacy, staged);
+      fs.linkSync(staged, dbPath);
+      fs.unlinkSync(staged);
     } catch (copyErr) {
-      for (const partial of createdDestFiles) {
-        try {
-          if (fs.existsSync(partial)) fs.rmSync(partial, { force: true });
-        } catch {
-          // ignore cleanup failure on partial destination copy only
-        }
-      }
       throw new Error(
         `Failed to copy legacy SQLite database from ${path.basename(legacyRootDb)} to ${path.basename(dbPath)}; ` +
           `all original files were preserved untouched. Manually back up the original database and restore before restarting. ` +
           `Cause: ${copyErr instanceof Error ? copyErr.message : String(copyErr)}`
       );
+    } finally {
+      legacy.close();
     }
   }
 
@@ -876,9 +865,8 @@ export function createSafeSqliteBackup(db: DatabaseSync, destPath: string): { pa
     fs.mkdirSync(dir, { recursive: true });
   }
   if (fs.existsSync(resolved)) {
-    fs.rmSync(resolved, { force: true });
+    throw new Error('Backup destination already exists. Choose a new file to preserve the original.');
   }
-  db.exec('PRAGMA wal_checkpoint(PASSIVE);');
   const safeLiteral = resolved.replace(/'/g, "''");
   db.exec(`VACUUM INTO '${safeLiteral}'`);
   const stat = fs.statSync(resolved);

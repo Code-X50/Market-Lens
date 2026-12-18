@@ -573,6 +573,55 @@ export const PG_SCHEMA_MIGRATIONS: ReadonlyArray<{ version: number; name: string
       );
     `,
   },
+  {
+    version: 4,
+    name: 'v7_2_atomic_published_snapshots',
+    sql: `
+      ALTER TABLE v7_scan_runs ADD COLUMN IF NOT EXISTS adjustment_mode TEXT DEFAULT 'TRADINGVIEW_ADJUSTED';
+      CREATE TABLE IF NOT EXISTS provider_telemetry (
+        provider_id TEXT PRIMARY KEY, requests_count BIGINT NOT NULL DEFAULT 0,
+        success_count BIGINT NOT NULL DEFAULT 0, failed_count BIGINT NOT NULL DEFAULT 0,
+        rate_limit_count BIGINT NOT NULL DEFAULT 0, avg_response_ms DOUBLE PRECISION NOT NULL DEFAULT 0,
+        cooldown_until TIMESTAMPTZ, last_429_at TIMESTAMPTZ, last_success_at TIMESTAMPTZ,
+        last_verified_candle TEXT, last_error TEXT, auth_disabled INTEGER NOT NULL DEFAULT 0,
+        auth_disabled_reason TEXT, updated_at TIMESTAMPTZ NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS benchmark_market_candles (
+        symbol TEXT NOT NULL, exchange TEXT NOT NULL, timeframe TEXT NOT NULL DEFAULT '30m',
+        candle_start TIMESTAMPTZ NOT NULL, candle_end TIMESTAMPTZ NOT NULL, session_date TEXT NOT NULL,
+        duration_minutes INTEGER NOT NULL DEFAULT 30,
+        open DOUBLE PRECISION NOT NULL, high DOUBLE PRECISION NOT NULL, low DOUBLE PRECISION NOT NULL,
+        close DOUBLE PRECISION NOT NULL, volume DOUBLE PRECISION NOT NULL DEFAULT 0,
+        source TEXT NOT NULL, source_interval TEXT, is_session_partial INTEGER NOT NULL DEFAULT 0,
+        is_final INTEGER NOT NULL DEFAULT 1, fetched_at TIMESTAMPTZ NOT NULL,
+        PRIMARY KEY (symbol, timeframe, candle_start)
+      );
+      CREATE TABLE IF NOT EXISTS historical_import_jobs (
+        id TEXT PRIMARY KEY, source TEXT NOT NULL, timeframe TEXT NOT NULL DEFAULT '30m', status TEXT NOT NULL,
+        total_items INTEGER NOT NULL DEFAULT 0, processed_items INTEGER NOT NULL DEFAULT 0,
+        stocks_imported INTEGER NOT NULL DEFAULT 0, candles_imported INTEGER NOT NULL DEFAULT 0,
+        failed_records INTEGER NOT NULL DEFAULT 0, cursor_state TEXT, started_at TIMESTAMPTZ NOT NULL,
+        updated_at TIMESTAMPTZ NOT NULL, completed_at TIMESTAMPTZ, message TEXT
+      );
+      CREATE TABLE IF NOT EXISTS v7_published_snapshots (
+        universe_id TEXT PRIMARY KEY,
+        published_run_id TEXT NOT NULL,
+        source_run_id TEXT NOT NULL,
+        membership_snapshot_id TEXT,
+        target_candle TEXT NOT NULL,
+        adjustment_mode TEXT NOT NULL DEFAULT 'TRADINGVIEW_ADJUSTED',
+        config_version INTEGER NOT NULL DEFAULT 1,
+        published_seq INTEGER NOT NULL DEFAULT 1,
+        source_started_at TIMESTAMPTZ NOT NULL,
+        total_symbols INTEGER NOT NULL DEFAULT 0,
+        analyzed_count INTEGER NOT NULL DEFAULT 0,
+        blocked_count INTEGER NOT NULL DEFAULT 0,
+        watch_eligible_count INTEGER NOT NULL DEFAULT 0,
+        trigger_eligible_count INTEGER NOT NULL DEFAULT 0,
+        published_at TIMESTAMPTZ NOT NULL
+      );
+    `,
+  },
 ];
 
 export async function runPgMigrations(pool: Pool): Promise<{ appliedVersions: number[] }> {
@@ -704,7 +753,7 @@ export async function checkPgHealth(connectionString?: string): Promise<{
       redactedUrl,
       serverVersion: null,
       migrationVersion: null,
-      error: err instanceof Error ? err.message : 'PostgreSQL health check failed',
+      error: 'PostgreSQL health check failed. Check connectivity and authentication.',
     };
   } finally {
     if (connectionString && pool) {

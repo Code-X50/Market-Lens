@@ -137,6 +137,9 @@ test('V7.2 Stage 1.4: Storage health distinguishes connected, restartTested, and
     const backupFile = path.join(dir, 'backup.db');
     const backup = createSafeSqliteBackup(db1, backupFile);
     assert.ok(backup.bytes > 0);
+    assert.throws(() => createSafeSqliteBackup(db1, backupFile), /already exists/);
+    assert.throws(() => createSafeSqliteBackup(db1, dbPath), /already exists/);
+    assert.equal(db1.prepare('PRAGMA integrity_check').get()?.integrity_check, 'ok');
 
     // Simulate clean restart (close & reopen same SQLite file)
     resetDbForTests();
