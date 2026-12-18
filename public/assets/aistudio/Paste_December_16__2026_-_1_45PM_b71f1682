@@ -1,0 +1,1808 @@
+# PROJECT: MARKETLENS — QUANTITATIVE SWING TRADING SCANNER
+
+## 1. Role and objective
+
+Act as a senior quantitative researcher, algorithmic trading system developer, financial data engineer, full-stack software engineer and financial dashboard UI/UX designer.
+
+Build a fully functional, production-quality personal stock market research application called **MarketLens**.
+
+The application must scan Indian equity markets, evaluate every eligible stock using five specific TradingView indicators, calculate transparent bullish and bearish confluence scores and display two independently ranked stock opportunity lists.
+
+This must be a deterministic quantitative research system, not an AI-generated stock recommendation application.
+
+The actual mathematical calculations and conditional logic from the five supplied Pine Scripts must form the foundation of the entire evaluation engine.
+
+Do not generate a frontend-only prototype.
+
+Implement the actual backend, API integrations, historical data management, indicator calculations, ranking algorithm, validation system, backtesting infrastructure and functional frontend.
+
+## 2. Non-negotiable requirements
+
+- Market: Indian equities.
+- Primary exchange: NSE.
+- Secondary exchange: BSE, optional.
+- Currency: INR.
+- Timezone: Asia/Kolkata.
+- Timeframe: Daily (1D) exclusively.
+- Use only fully completed daily candles.
+- Scan every eligible stock in the selected universe, not a hardcoded list.
+- Do not require a broker API or Demat account.
+- Use free data sources and free API tiers where their coverage and usage permissions allow.
+- Do not automatically activate paid API services.
+- Do not generate synthetic data in live mode.
+- Do not generate fictional stock recommendations.
+- Do not use Gemini or another LLM to calculate technical indicators or assign trading scores.
+- Do not execute actual trades or connect to order-placement APIs.
+- Preserve the supplied Pine Script calculation logic.
+- Display incomplete data and failed calculations transparently.
+- Do not silently modify indicator parameters, conditions or formulas.
+
+The application is intended for private research and paper trading.
+
+## 3. Technology stack
+
+Use the following architecture, adapting it only where necessary for Google AI Studio's supported runtime.
+
+Frontend:
+
+- React
+- TypeScript
+- Tailwind CSS
+- TradingView Lightweight Charts for financial charts
+- TanStack Table for sorting and filtering large stock universes
+- TanStack Query for API state management
+
+Backend:
+
+- Node.js
+- Express.js
+- TypeScript
+- Modular quantitative indicator engine
+- Server-side API integration layer
+- Background job architecture for scanning where supported
+
+Storage:
+
+- Persistent PostgreSQL or Supabase database when configured.
+- A local development database or supported persistent storage for initial development.
+- Do not rely on temporary server filesystem storage for production persistence.
+
+Testing:
+
+- Vitest or Jest.
+- Unit tests for every technical indicator.
+- Integration tests for data providers.
+- Golden-reference tests against TradingView outputs.
+- End-to-end tests for the scanner.
+
+Do not require an external Python service for the initial implementation. Implement the quantitative calculations directly in TypeScript with tested Pine-compatible mathematical primitives.
+
+## 4. Market data integration
+
+Create a modular market data provider architecture.
+
+Implement a common interface for:
+
+- Fetching historical daily candles.
+- Fetching the latest completed daily candle.
+- Fetching full-market snapshots where available.
+- Fetching available stock symbols.
+- Fetching benchmark index history.
+- Fetching corporate actions where available.
+- Checking provider health and remaining quota.
+
+### Provider A: TejHQ
+
+Support documented TejHQ endpoints for:
+
+- Daily OHLCV.
+- Market snapshots.
+- Corporate actions.
+- Adjusted historical prices.
+- Symbol history.
+- API usage and service status.
+
+Read the current API documentation before implementing endpoint paths, parameters, authentication and response parsing.
+
+Environment variable:
+
+`TEJHQ_API_KEY`
+
+Use this as a candidate primary provider for personal EOD research, subject to data permissions and verified coverage.
+
+TejHQ does not supply official Nifty index values. Implement a separate benchmark data source.
+
+### Provider B: Yahoo Finance
+
+Implement an optional unofficial Yahoo Finance adapter for permitted personal research use.
+
+Example symbol mappings:
+
+- RELIANCE → RELIANCE.NS
+- TCS → TCS.NS
+- INFY → INFY.NS
+- HDFCBANK → HDFCBANK.NS
+- Nifty 50 → ^NSEI
+
+Do not assume all Yahoo endpoints are supported or guaranteed.
+
+Disable the adapter if the applicable terms do not permit the intended usage.
+
+### Provider C: EODHD
+
+Environment variable:
+
+`EODHD_API_KEY`
+
+Use as an optional secondary provider for supported instruments.
+
+Validate exchange availability and historical depth before enabling it.
+
+Respect free-tier request limits.
+
+### Provider D: Alpha Vantage
+
+Environment variable:
+
+`ALPHA_VANTAGE_API_KEY`
+
+Use for limited validation of supported securities.
+
+Do not assume that BSE coverage implies equivalent NSE coverage.
+
+Do not use it for complete daily market scans when its quota is insufficient.
+
+### Provider E: CSV and historical dataset import
+
+Support importing:
+
+- NSE Bhavcopy files obtained through permitted downloads.
+- TejHQ historical Parquet datasets.
+- User-supplied CSV files.
+- Historical Nifty 50 index data.
+- Corporate action datasets.
+- Stock universe lists.
+
+Validate the schema before importing.
+
+Support manual upload as a reliable fallback.
+
+Do not scrape restricted websites or bypass access controls.
+
+### API security
+
+Store all API keys in server-side secrets using environment variables.
+
+Never expose API keys in:
+
+- Frontend JavaScript.
+- Browser network responses.
+- Application logs.
+- Public repositories.
+- Error messages.
+
+Create an API Settings page with connection test functionality and masked key status.
+
+## 5. Stock universe management
+
+Support the following scanning universes:
+
+- All eligible NSE equity stocks.
+- Nifty 50.
+- Nifty 100.
+- Nifty 200.
+- Nifty 500.
+- Nifty Midcap.
+- Nifty Smallcap.
+- Custom watchlist.
+- User-imported stock universe.
+
+Default to all eligible NSE equities.
+
+Use verified stock lists and actual index constituents when available.
+
+Do not label a proprietary liquidity-ranked list as an official Nifty index.
+
+Exclude ETFs, preference shares, bonds, warrants, REITs, InvITs and other non-equity instruments unless explicitly enabled.
+
+Maintain metadata including:
+
+- Symbol.
+- Company name.
+- Exchange.
+- ISIN.
+- Trading series.
+- Sector, when verified.
+- Listing status.
+- Data coverage.
+
+Implement optional configurable liquidity filters.
+
+Suggested initial research settings:
+
+- Minimum share price: ₹20.
+- Minimum average daily traded value over 20 sessions: ₹1 crore.
+- Minimum historical observations: 250 completed sessions.
+- Preferred warm-up history: at least 750 completed sessions.
+
+Display the reason whenever a stock is excluded.
+
+Never silently restrict the scanner to a small sample of famous stocks.
+
+## 6. Historical market data engine
+
+Standardize every candle into the following schema:
+
+```typescript
+interface DailyCandle {
+  instrumentId: string;
+  symbol: string;
+  exchange: string;
+  sessionDate: string;
+  open: number;
+  high: number;
+  low: number;
+  close: number;
+  volume: number;
+  source: string;
+  adjustmentMode: string;
+  isFinal: boolean;
+  fetchedAt: string;
+}
+```
+
+During initial setup, import approximately three years of historical daily data wherever available.
+
+Allow longer historical datasets for backtesting.
+
+After initialization, use incremental daily updates instead of repeatedly downloading the complete historical dataset.
+
+Maintain a unique database constraint on instrument, session date and adjustment mode.
+
+Store raw prices separately from adjusted prices.
+
+Handle stock splits, bonuses, symbol changes and other corporate actions correctly.
+
+Use internally consistent adjusted OHLC and volume treatment. Never mix adjusted closing prices with incompatible unadjusted high, low and open prices.
+
+Support a TradingView-compatible adjustment mode.
+
+Do not invent missing candles or forward-fill missing stock prices.
+
+## 7. Data validation and fallback engine
+
+Before running any indicator, validate:
+
+- Date and symbol identity.
+- Positive and finite OHLC prices.
+- Non-negative volume.
+- High greater than or equal to open, close and low.
+- Low less than or equal to open, close and high.
+- Duplicate dates.
+- Missing trading sessions.
+- Stale data.
+- Corporate action discontinuities.
+- Benchmark availability.
+- Sufficient historical observations.
+- Consistent adjustment methodology.
+
+Implement provider fallback when:
+
+- An API returns HTTP 429.
+- A provider experiences a timeout.
+- Data is unavailable.
+- The response schema is invalid.
+- The provider has exhausted its permitted request quota.
+
+Use bounded exponential backoff, configurable concurrency, caching and rate-limit awareness.
+
+Do not rotate accounts or keys to circumvent provider limits.
+
+Compare data providers only when the symbol, date, currency, adjustment basis and session definitions match.
+
+Suggested configurable discrepancy flags:
+
+- Closing price difference greater than 0.5%.
+- Volume difference greater than 5%.
+- Missing or mismatched trading date.
+
+These thresholds are validation heuristics, not proof that a provider is correct.
+
+Never automatically average conflicting prices.
+
+Quarantine unresolved discrepancies.
+
+Record which provider was used for every candle.
+
+When an entire market scan cannot complete because of API quotas, persist the scan progress and clearly label it incomplete.
+
+## 8. Pine Script compatibility layer
+
+Implement and independently test the following mathematical primitives:
+
+- SMA.
+- EMA.
+- Wilder's RMA.
+- True Range.
+- ATR using Wilder's RMA.
+- RSI using Wilder's smoothing.
+- Rolling highest.
+- Rolling lowest.
+- Population standard deviation.
+- Linear regression endpoint.
+- SuperTrend.
+- Crossover.
+- Crossunder.
+- Previous-bar references.
+- Pine Script `nz()` behavior.
+- Pine Script `na` handling.
+- Persistent `var` state.
+- Confirmed-bar behavior.
+
+Follow the semantics of the supplied Pine Script versions.
+
+For example, a reference to `high[1]` must access the previous candle, not the current candle.
+
+Stateful calculations must process historical bars chronologically.
+
+Do not round intermediate calculations.
+
+Use full floating-point precision internally.
+
+Do not replace Wilder's ATR with a simple moving average of True Range.
+
+Do not use a different SuperTrend direction convention without explicitly mapping it to Pine Script.
+
+## 9. Indicator engine
+
+Create five independent modules.
+
+### MODULE 1: Daily Swing Trader PRO v3.2
+
+Author: jcking48.
+
+Use the complete supplied Pine Script as the canonical reference.
+
+Implement the following default parameters:
+
+| Parameter | Default |
+|---|---:|
+| Fast EMA | 10 |
+| Pullback EMA | 21 |
+| Trend SMA | 50 |
+| Major trend SMA | 200 |
+| SuperTrend ATR period | 10 |
+| SuperTrend factor | 3.0 |
+| Breakout lookback | 10 |
+| Pullback ATR allowance | 0.75 |
+| Maximum extension ATR | 2.0 |
+| RSI length | 14 |
+| Relative volume lookback | 20 |
+| Minimum normal RVOL | 1.0 |
+| Minimum strong RVOL | 1.2 |
+| ATR length | 14 |
+| Minimum ATR percentage | 0.75 |
+| Swing stop lookback | 5 |
+| Stop buffer ATR | 0.10 |
+| Reward-risk multiple | 2.0 |
+
+Calculate the exact bullish trend conditions:
+
+```text
+close > SMA50
+AND close > SMA200
+AND close > EMA21
+AND EMA10 > EMA21
+AND EMA21 > previous EMA21
+```
+
+Calculate the exact bearish trend conditions:
+
+```text
+close < SMA50
+AND close < SMA200
+AND close < EMA21
+AND EMA10 < EMA21
+AND EMA21 < previous EMA21
+```
+
+Implement bullish and bearish extension calculations, ATR percentage filters, SuperTrend direction and relative volume.
+
+Implement the previous 10-bar breakout and breakdown levels, excluding the current candle.
+
+Bullish breakout:
+
+```text
+close > previous 10-bar highest high
+AND close > open
+```
+
+Bullish pullback:
+
+```text
+low <= EMA10
+AND low >= EMA21 - ATR × 0.75
+AND close > EMA10
+AND close > EMA21
+AND close > previous high
+AND close > open
+```
+
+Bearish breakdown:
+
+```text
+close < previous 10-bar lowest low
+AND close < open
+```
+
+Bearish failed rally:
+
+```text
+high >= EMA10
+AND high <= EMA21 + ATR × 0.75
+AND close < EMA10
+AND close < EMA21
+AND close < previous low
+AND close < open
+```
+
+The bullish base condition must include:
+
+- Confirmed daily bar.
+- Bullish trend.
+- Bullish SuperTrend.
+- RSI strictly above 50 and below 75.
+- RVOL greater than or equal to 1.0.
+- ATR percentage greater than or equal to 0.75.
+- Long extension not greater than 2.0 ATR.
+
+The bearish base condition must include:
+
+- Confirmed daily bar.
+- Bearish trend.
+- Bearish SuperTrend.
+- RSI strictly below 50 and above 25.
+- RVOL greater than or equal to 1.0.
+- ATR percentage greater than or equal to 0.75.
+- Short extension not greater than 2.0 ATR.
+
+Strong bullish signals additionally require:
+
+- RSI between 55 and 70 inclusive.
+- RVOL greater than or equal to 1.2.
+- Candle closing in its upper 25%, including the original zero-range handling.
+
+Strong bearish signals additionally require:
+
+- RSI between 30 and 45 inclusive.
+- RVOL greater than or equal to 1.2.
+- Candle closing in its lower 25%, including the original zero-range handling.
+
+Implement the original raw signal calculations and new-signal edge detection:
+
+```text
+newStrongBuy = strongBuyRaw AND NOT previousStrongBuyRaw
+newBuy = buyRaw AND NOT strongBuyRaw AND NOT previousBuyRaw
+
+newStrongSell = strongSellRaw AND NOT previousStrongSellRaw
+newSell = sellRaw AND NOT strongSellRaw AND NOT previousSellRaw
+```
+
+Implement the complete original trade-state management.
+
+This includes:
+
+- Persistent entry price.
+- Persistent stop-loss.
+- Persistent target.
+- Last signal.
+- Last setup.
+- Last exit.
+- Trade direction.
+- Entry bar.
+- Active trade checks.
+- Stop-loss priority when stop and target are both touched.
+- No exit check on the entry candle.
+- No new entry on a candle where an exit occurred.
+- No new entry while an existing simulated trade is active.
+
+Long stop:
+
+```text
+Lowest low over 5 bars - 0.10 × ATR
+```
+
+Short stop:
+
+```text
+Highest high over 5 bars + 0.10 × ATR
+```
+
+Original reference entry price is the signal candle's closing price.
+
+Calculate the 2R target exactly as the source code does.
+
+Expose the following separately:
+
+- Current trend.
+- Raw signal conditions.
+- Fresh entry event.
+- Active simulated trade.
+- Most recent historical signal.
+- Signal age.
+- Exit event.
+- Entry reference.
+- Stop-loss.
+- Target.
+- RSI.
+- RVOL.
+- ATR.
+- ATR percentage.
+- SuperTrend.
+- Setup type.
+
+An old historical BUY must not be presented as a fresh BUY.
+
+### MODULE 2: Mansfield Relative Strength vs Benchmark
+
+Default benchmark: Nifty 50.
+
+Default smoothing length: 200 daily candles.
+
+Implement:
+
+```text
+ratio = stockClose / benchmarkClose
+ratioMA = SMA(ratio, 200)
+rsm = (ratio / ratioMA - 1) × 100
+```
+
+Implement:
+
+```text
+crossUp = current RSM > 0 AND previous RSM <= 0
+
+crossDown = current RSM < 0 AND previous RSM >= 0
+```
+
+Calculate the original green or red plot state according to whether RSM is greater than or equal to zero.
+
+Match stock and benchmark candles using the correct exchange session date.
+
+Do not substitute NIFTYBEES or another ETF for Nifty 50 without explicitly identifying it as a different benchmark.
+
+If benchmark data is unavailable, mark this indicator unavailable and withhold the stock from the complete five-indicator ranking.
+
+Return:
+
+- Current RSM.
+- Previous RSM.
+- RSM change.
+- Zero-line crossover.
+- Zero-line crossunder.
+- Relative outperformance or underperformance state.
+- Benchmark identity.
+
+Optional derived features for the ranking engine:
+
+- Five-day RSM change.
+- Twenty-day RSM change.
+- Cross-sectional relative strength percentile.
+
+Keep these derived features separate from the original Pine Script output.
+
+### MODULE 3: Squeeze Momentum Indicator — LazyBear
+
+Default parameters:
+
+- Bollinger Band length: 20.
+- Bollinger Band multiplier: 2.0.
+- Keltner Channel length: 20.
+- Keltner Channel multiplier: 1.5.
+- Use True Range: true.
+
+Support two calculation modes.
+
+Mode A: EXACT_SOURCE.
+
+```text
+basis = SMA(close, BBLength)
+dev = KCMultiplier × STDEV(close, BBLength)
+```
+
+Mode B: CORRECTED.
+
+```text
+basis = SMA(close, BBLength)
+dev = BBMultiplier × STDEV(close, BBLength)
+```
+
+Default to EXACT_SOURCE mode.
+
+Calculate:
+
+```text
+upperBB = basis + dev
+lowerBB = basis - dev
+
+ma = SMA(close, KCLength)
+range = TrueRange if enabled, otherwise high - low
+rangeMA = SMA(range, KCLength)
+
+upperKC = ma + rangeMA × KCMultiplier
+lowerKC = ma - rangeMA × KCMultiplier
+```
+
+Squeeze conditions:
+
+```text
+sqzOn = lowerBB > lowerKC AND upperBB < upperKC
+
+sqzOff = lowerBB < lowerKC AND upperBB > upperKC
+
+noSqz = NOT sqzOn AND NOT sqzOff
+```
+
+Calculate momentum using the exact nested-average and linear regression formula:
+
+```text
+highestHigh = highest(high, KCLength)
+lowestLow = lowest(low, KCLength)
+
+midpoint = (highestHigh + lowestLow) / 2
+
+reference = (midpoint + SMA(close, KCLength)) / 2
+
+momentum = LINREG(close - reference, KCLength, 0)
+```
+
+Histogram color:
+
+```text
+If momentum > 0:
+    If momentum > nz(previousMomentum):
+        LIME
+    Else:
+        GREEN
+Else:
+    If momentum < nz(previousMomentum):
+        RED
+    Else:
+        MAROON
+```
+
+Zero-line cross color:
+
+```text
+If noSqz:
+    BLUE
+Else if sqzOn:
+    BLACK
+Else:
+    GRAY
+```
+
+Return the actual original indicator outputs.
+
+Additionally derive:
+
+- Consecutive squeeze duration.
+- First squeeze release event.
+- Release age.
+- Current momentum direction.
+- Momentum acceleration or deceleration.
+- Momentum normalized by ATR.
+
+A squeeze alone must not be interpreted as bullish or bearish.
+
+Clearly distinguish original indicator outputs from these derived ranking features.
+
+### MODULE 4: Chandelier Exit — everget
+
+Default settings:
+
+- ATR period: 22.
+- ATR multiplier: 3.0.
+- Use closing prices for extremums: true.
+- Await bar confirmation: true.
+
+Implement:
+
+```text
+atrDistance = 3 × ATR(22)
+
+longStopRaw = Highest(close, 22) - atrDistance
+
+shortStopRaw = Lowest(close, 22) + atrDistance
+```
+
+When using high/low mode, substitute the rolling highest high and lowest low as specified in the original script.
+
+Preserve the recursive state logic:
+
+```text
+longStopPrev = nz(previousLongStop, longStopRaw)
+
+If previousClose > longStopPrev:
+    longStop = max(longStopRaw, longStopPrev)
+Else:
+    longStop = longStopRaw
+```
+
+```text
+shortStopPrev = nz(previousShortStop, shortStopRaw)
+
+If previousClose < shortStopPrev:
+    shortStop = min(shortStopRaw, shortStopPrev)
+Else:
+    shortStop = shortStopRaw
+```
+
+Initialize the persistent direction as specified in the original source.
+
+Direction:
+
+```text
+If currentClose > shortStopPrev:
+    direction = 1
+Else if currentClose < longStopPrev:
+    direction = -1
+Else:
+    direction = previousDirection
+```
+
+Fresh events:
+
+```text
+buySignal = direction == 1 AND previousDirection == -1
+
+sellSignal = direction == -1 AND previousDirection == 1
+```
+
+Return:
+
+- Current trend direction.
+- Previous trend direction.
+- Current long stop.
+- Current short stop.
+- Active trailing stop.
+- Fresh BUY or SELL event.
+- Date of latest reversal.
+- Distance to trailing stop.
+- Signal age.
+
+Do not treat the persistent bullish state as a new BUY event every day.
+
+### MODULE 5: VCP-Minervini v2
+
+Use the exact supplied bullish-only implementation.
+
+Default settings:
+
+- VCP period: 50.
+- Pivot lookback: 20.
+- Volatility tolerance: 1.1.
+- Volume exit comparison period: 5.
+- Range exit comparison period: 5.
+- VCP countdown: 5.
+- EMA period: 50.
+- ATR period: 14.
+
+Calculate:
+
+```text
+atr = ATR(14)
+tr = high - low
+
+avgTR = SMA(tr, 5)
+avgVol = SMA(volume, 5)
+
+ema = EMA(close, 50)
+
+priceAboveEMA = close > ema
+
+lowVol = Lowest(atr, 50)
+
+volContraction = atr <= lowVol × 1.1
+
+vcpCriterion = volContraction AND priceAboveEMA
+```
+
+Maintain persistent countdown state:
+
+```text
+If vcpCriterion:
+    countdown = 5
+Else:
+    countdown = max(previousCountdown - 1, 0)
+
+vcpActive = countdown > 0
+```
+
+Maintain persistent pivot state:
+
+```text
+If vcpCriterion OR (pivotHigh is NA AND vcpActive):
+    pivotHigh = Highest(high, 20)
+```
+
+Preserve the original execution order, including the current candle in the rolling pivot calculation.
+
+Do not change the pivot to exclude the current candle unless implementing an explicitly separate experimental variant.
+
+Implement persistent breakout state:
+
+```text
+breakoutNow =
+    vcpActive
+    AND NOT inBreakout
+    AND close > pivotHigh
+    AND priceAboveEMA
+```
+
+```text
+exitCondition =
+    inBreakout
+    AND volume < avgVol
+    AND tr < avgTR
+```
+
+```text
+If breakoutNow:
+    inBreakout = true
+Else if exitCondition:
+    inBreakout = false
+```
+
+Return:
+
+- VCP potential.
+- Volatility contraction status.
+- VCP countdown.
+- Pivot resistance.
+- Fresh breakout event.
+- Active breakout state.
+- Breakout exit event.
+- Distance from resistance.
+- EMA filter status.
+
+This module has no native bearish entry signal.
+
+Do not treat breakout exits or missing VCP patterns as bearish evidence.
+
+An experimental inverse VCP can be added later, but it must be disabled by default and must not be represented as the original indicator.
+
+## 10. Standardized indicator results
+
+Each module must return a consistent result structure:
+
+```typescript
+interface IndicatorEvaluation {
+  indicatorId: string;
+  sourceVersion: string;
+  dataDate: string;
+
+  direction:
+    | "BULLISH"
+    | "BEARISH"
+    | "NEUTRAL"
+    | "UNAVAILABLE";
+
+  event: string | null;
+  eventDate: string | null;
+  signalAge: number | null;
+
+  strength: number;
+
+  values: Record<
+    string,
+    number | string | boolean | null
+  >;
+
+  passedConditions: string[];
+  failedConditions: string[];
+  explanation: string;
+
+  isValid: boolean;
+}
+```
+
+All strength values and explanations used for ranking are an additional application layer. They are not part of the original Pine Scripts unless explicitly present in the source.
+
+## 11. Quantitative ranking engine
+
+Implement two independent directional scores:
+
+- Bullish confluence score.
+- Bearish confluence score.
+
+Both range from 0 to 100.
+
+These must not be described as the probability of a profitable trade.
+
+### Initial weights
+
+| Indicator | Weight |
+|---|---:|
+| Daily Swing Trader PRO | 30 |
+| Mansfield RS | 20 |
+| Squeeze Momentum | 20 |
+| Chandelier Exit | 15 |
+| VCP-Minervini | 15 |
+
+Make all weights configurable and versioned.
+
+### A. Daily Swing Trader PRO strength
+
+Apply the following precedence:
+
+| Condition | Directional strength |
+|---|---:|
+| Fresh strong BUY or SELL | 1.00 |
+| Fresh normal BUY or SELL | 0.85 |
+| Aligned active trade with valid underlying trend | 0.70 |
+| Aligned base and raw setup without fresh entry | 0.60 |
+| Aligned trend and base conditions only | 0.45 |
+| Trend alone | 0.25 |
+| No directional alignment | 0.00 |
+
+Treat BUY and SELL as opposite directions.
+
+Do not generate a new entry from an existing active state.
+
+An exit event invalidates the active-trade contribution.
+
+### B. Mansfield Relative Strength strength
+
+Bullish scoring:
+
+| Condition | Strength |
+|---|---:|
+| Fresh zero-line cross upward | 1.00 |
+| Positive and rising RSM | 0.85 |
+| Positive but not rising RSM | 0.50 |
+| Negative RSM | 0.00 |
+
+Bearish scoring:
+
+| Condition | Strength |
+|---|---:|
+| Fresh zero-line cross downward | 1.00 |
+| Negative and falling RSM | 0.85 |
+| Negative but not falling RSM | 0.50 |
+| Positive RSM | 0.00 |
+
+At exactly zero, assign a neutral contribution unless the original event conditions establish otherwise.
+
+### C. Squeeze Momentum strength
+
+Bullish scoring:
+
+| Condition | Strength |
+|---|---:|
+| Fresh squeeze release with lime momentum | 1.00 |
+| Lime momentum with squeeze off | 0.85 |
+| Lime momentum without confirmed release | 0.65 |
+| Positive but weakening green momentum | 0.40 |
+| Negative momentum | 0.00 |
+
+Bearish scoring:
+
+| Condition | Strength |
+|---|---:|
+| Fresh squeeze release with bright red momentum | 1.00 |
+| Bright red momentum with squeeze off | 0.85 |
+| Bright red momentum without confirmed release | 0.65 |
+| Negative but recovering maroon momentum | 0.40 |
+| Positive momentum | 0.00 |
+
+Exactly zero momentum contributes zero directional strength.
+
+### D. Chandelier Exit strength
+
+| Condition | Strength |
+|---|---:|
+| Fresh direction reversal | 1.00 |
+| Direction reversal within previous 3 sessions | 0.85 |
+| Existing aligned trend direction | 0.60 |
+| Opposing direction | 0.00 |
+
+### E. VCP-Minervini strength
+
+| Condition | Bullish strength |
+|---|---:|
+| Fresh breakout | 1.00 |
+| Active breakout | 0.80 |
+| Valid VCP potential | 0.45 |
+| Active VCP countdown | 0.30 |
+| No setup | 0.00 |
+
+VCP bearish strength is not applicable.
+
+### Score calculations
+
+```text
+Bullish Score =
+100 × (
+    30 × DailySwingBull
+  + 20 × MansfieldBull
+  + 20 × SqueezeBull
+  + 15 × ChandelierBull
+  + 15 × VCPBull
+) / 100
+```
+
+```text
+Bearish Score =
+100 × (
+    30 × DailySwingBear
+  + 20 × MansfieldBear
+  + 20 × SqueezeBear
+  + 15 × ChandelierBear
+) / 85
+```
+
+When weights change, calculate the denominators dynamically.
+
+The directional scores are individually normalized because VCP has no native bearish equivalent.
+
+Do not silently remove unavailable indicators from the denominator. A missing-data result must be classified as incomplete, not awarded an artificially high score.
+
+### Directional agreement
+
+Count directional agreement among the four bidirectional indicators separately from VCP.
+
+Suggested initial qualification criteria:
+
+- Complete and valid data.
+- Minimum confluence score of 65.
+- At least three of four bidirectional indicators aligned.
+- Directional score exceeds opposing score by at least 15 points.
+
+Make these criteria configurable.
+
+VCP can improve bullish ranking but cannot independently force a stock into the bullish list.
+
+Stocks failing qualification belong in a neutral or watchlist category.
+
+### Signal classification
+
+| Score | Classification |
+|---|---|
+| 90–100 | Very high confluence |
+| 80–89.99 | High confluence |
+| 65–79.99 | Moderate confluence |
+| 50–64.99 | Developing setup |
+| Below 50 | Low confluence |
+
+These are descriptive score ranges and not validated investment performance categories.
+
+### Sorting
+
+Rank each directional list by:
+
+1. Confluence score, descending.
+2. Directional agreement count, descending.
+3. Fresh entry event priority.
+4. Signal recency.
+5. Average traded value.
+6. Symbol as deterministic tie-breaker.
+
+Prevent any stock from appearing in both qualified directional lists.
+
+When signals conflict, classify the stock as mixed.
+
+Distinguish:
+
+- Fresh opportunities.
+- Active setups.
+- Developing setups.
+- Stale historical signals.
+- Exit or invalidation events.
+
+## 12. Main dashboard design
+
+Create a professional quantitative trading terminal.
+
+Design requirements:
+
+- Dark and light mode.
+- Graphite and navy base colors in dark mode.
+- Green bullish indicators.
+- Red bearish indicators.
+- Amber developing setups.
+- Clear typography.
+- High information density without visual clutter.
+- Responsive desktop and mobile layouts.
+- Professional financial research appearance.
+- Avoid unnecessary gradients, animations and decorative graphics.
+
+### Dashboard header
+
+Display:
+
+- Latest completed market data date.
+- Nifty 50 benchmark status.
+- Total stocks in selected universe.
+- Stocks successfully scanned.
+- Stocks excluded.
+- Stocks with incomplete data.
+- Number of bullish opportunities.
+- Number of bearish opportunities.
+- Scan completion percentage.
+- Last scan time.
+- Active data provider.
+- API health status.
+
+### Main content
+
+Create two prominent side-by-side ranked tables.
+
+LEFT COLUMN:
+
+**Bullish Opportunities**
+
+RIGHT COLUMN:
+
+**Bearish Opportunities**
+
+Each table must support:
+
+- Sorting.
+- Pagination or virtualization.
+- Search.
+- Filtering.
+- CSV export.
+- Stock detail navigation.
+
+Display for each stock:
+
+- Rank.
+- Symbol.
+- Company name.
+- Latest closing price.
+- Daily percentage change.
+- Confluence score.
+- Directional agreement count.
+- Latest signal.
+- Signal age.
+- Setup type.
+- Data quality status.
+
+Display indicator badges for each stock:
+
+```text
+DAILY SWING | MANSFIELD RS | SQUEEZE | CE | VCP
+```
+
+Use green, red, amber and neutral badges to represent the actual indicator outputs.
+
+On mobile, stack the bullish and bearish tables vertically.
+
+Do not display fake stock results before a successful data scan.
+
+## 13. Stock analysis detail page
+
+Clicking a stock must open its complete quantitative analysis.
+
+### Section A: Price chart
+
+Display:
+
+- Daily candlestick chart.
+- Volume.
+- EMA10.
+- EMA21.
+- SMA50.
+- SMA200.
+- EMA50 for VCP.
+- SuperTrend.
+- Chandelier Exit trailing stops.
+- VCP pivot resistance.
+- Historical BUY and SELL markers.
+- Entry, stop and target levels from Daily Swing Trader PRO.
+
+### Section B: Indicator panels
+
+Include separate visual panels for:
+
+- Mansfield RS histogram.
+- Squeeze Momentum histogram and squeeze crosses.
+- Chandelier Exit state.
+- VCP setup and breakout state.
+- Daily Swing Trader PRO setup conditions.
+
+### Section C: Evaluation breakdown
+
+For each indicator display:
+
+- Current direction.
+- Original indicator signal.
+- Latest event date.
+- Signal age.
+- Actual numerical values.
+- Parameters used.
+- Every passed and failed condition.
+- Assigned ranking strength.
+- Weight.
+- Contribution to total score.
+
+Example:
+
+```text
+Daily Swing Trader PRO
+
+Price > SMA50: PASS
+Price > SMA200: PASS
+Price > EMA21: PASS
+EMA10 > EMA21: PASS
+EMA21 rising: PASS
+RSI range: PASS
+RVOL threshold: FAIL
+SuperTrend bullish: PASS
+
+Result: Bullish trend, no valid entry event.
+```
+
+Never use an LLM to invent these explanations.
+
+Construct them deterministically from actual evaluated conditions.
+
+### Section D: Risk information
+
+Display the original source-derived trade reference levels when a valid entry event exists.
+
+Include:
+
+- Signal close.
+- Original stop-loss reference.
+- Original target.
+- Reward-risk ratio.
+- ATR percentage.
+- Distance from current close.
+- Chandelier trailing stop.
+- Whether the original simulated setup remains active.
+
+Do not create fictional entry or target prices for stocks without valid entry signals.
+
+Distinguish signal-close reference prices from executable future prices.
+
+## 14. Advanced scanner filters
+
+Include functional filters for:
+
+- Exchange.
+- Stock universe.
+- Sector.
+- Minimum confluence score.
+- Number of aligned indicators.
+- Minimum price.
+- Minimum liquidity.
+- Fresh signals only.
+- Maximum signal age.
+- Strong BUY.
+- Strong SELL.
+- Breakout.
+- Pullback.
+- Failed rally.
+- Breakdown.
+- VCP potential.
+- Fresh VCP breakout.
+- Squeeze ON.
+- Fresh squeeze release.
+- Positive relative strength.
+- Negative relative strength.
+- Chandelier bullish.
+- Chandelier bearish.
+- Data source.
+- Data quality.
+
+All filters must operate on real backend evaluation results.
+
+Include a stock search field that searches the entire available instrument database.
+
+Do not implement only a dropdown of predefined stocks.
+
+## 15. Automatic daily scan workflow
+
+Implement the following workflow:
+
+```text
+Check latest exchange trading session
+              ↓
+Check provider data availability
+              ↓
+Fetch completed daily market data
+              ↓
+Fetch completed benchmark data
+              ↓
+Validate and store candles
+              ↓
+Load historical warm-up data
+              ↓
+Run all five indicator modules
+              ↓
+Generate directional scores
+              ↓
+Apply eligibility and agreement rules
+              ↓
+Rank bullish and bearish results
+              ↓
+Persist complete daily scan snapshot
+              ↓
+Update dashboard
+```
+
+Schedule the scan after final EOD data becomes available, not merely when the exchange closes.
+
+Suggested scheduling:
+
+- Initial availability check at 18:30 IST.
+- Configurable retries until the provider publishes final data.
+- Next morning retry if required.
+
+Do not assume daily data is available immediately at 15:30 IST.
+
+Use an exchange trading calendar to avoid scanning nonexistent sessions on weekends and holidays.
+
+Include:
+
+- Run Scan Now.
+- Scan status.
+- Pause and resume where supported.
+- Cancel scan.
+- Retry failed stocks.
+- Incremental update.
+- Full history rebuild.
+
+If the deployment environment does not support reliable scheduled jobs, implement a protected scheduled-job endpoint and provide explicit setup instructions for an external scheduler.
+
+Do not pretend that an in-memory browser timer is a production scheduler.
+
+## 16. Database design
+
+Create tables for:
+
+```text
+instruments
+daily_candles
+benchmark_candles
+corporate_actions
+stock_universes
+universe_memberships
+data_sources
+data_validation_logs
+indicator_configurations
+indicator_results
+ranking_configurations
+daily_rankings
+scan_jobs
+scan_job_errors
+watchlists
+backtest_runs
+backtest_trades
+backtest_metrics
+```
+
+Persist:
+
+- Historical candles.
+- Provider provenance.
+- Indicator parameter versions.
+- Indicator source versions.
+- Daily indicator outputs.
+- Daily rankings.
+- Scan coverage.
+- Scan failures.
+- Historical signal events.
+
+Make historical rankings reproducible using the same data and configuration versions.
+
+## 17. Backend endpoints
+
+Implement documented endpoints similar to:
+
+```text
+GET  /api/market/status
+GET  /api/instruments
+GET  /api/instruments/search
+GET  /api/universes
+
+POST /api/data/import
+POST /api/data/sync
+GET  /api/data/quality
+GET  /api/providers/status
+
+POST /api/scans/run
+GET  /api/scans/:id/status
+POST /api/scans/:id/cancel
+POST /api/scans/:id/retry
+
+GET  /api/rankings/latest
+GET  /api/rankings/history
+
+GET  /api/stocks/:symbol/candles
+GET  /api/stocks/:symbol/analysis
+GET  /api/stocks/:symbol/signals
+
+GET  /api/settings/indicators
+PUT  /api/settings/indicators
+
+GET  /api/settings/ranking
+PUT  /api/settings/ranking
+
+POST /api/backtests/run
+GET  /api/backtests/:id
+```
+
+Use validated request schemas, consistent error responses, authentication and appropriate pagination.
+
+## 18. Backtesting and strategy validation
+
+Implement a dedicated backtesting page.
+
+The five scripts are indicators, not complete independently validated trading systems. Define and disclose the additional execution rules required for backtesting.
+
+Allow testing of:
+
+- Individual indicator signals.
+- All five-indicator confluence.
+- Different indicator weight combinations.
+- Different score thresholds.
+- Different agreement requirements.
+- Original and corrected Squeeze Momentum modes.
+
+Use historical daily candles only.
+
+Prevent:
+
+- Look-ahead bias.
+- Future-data leakage.
+- Survivorship bias where point-in-time universe data is available.
+- Unrealistic fills.
+- Same-close execution assumptions.
+- Excessive parameter optimization.
+
+Signals calculated after the daily close should normally be executed at the next available session's opening price in executable backtests.
+
+Maintain a separate indicator-parity simulation that preserves the original Pine Script close-price reference.
+
+If the stop and target are both touched within the same daily candle, use a documented conservative stop-first assumption.
+
+Account for gaps through stop-loss levels.
+
+Include configurable:
+
+- Brokerage.
+- STT.
+- GST.
+- Exchange charges.
+- Stamp duty.
+- SEBI charges.
+- DP charges when applicable.
+- Slippage.
+- Maximum portfolio positions.
+- Position sizing.
+- Initial capital.
+
+Do not assume the original source indicator's target was actually executable.
+
+Report:
+
+| Metric |
+|---|
+| Total return |
+| CAGR |
+| Maximum drawdown |
+| Sharpe ratio |
+| Sortino ratio |
+| Calmar ratio |
+| Win rate |
+| Profit factor |
+| Expectancy per trade |
+| Average winning trade |
+| Average losing trade |
+| Average holding duration |
+| Total trades |
+| Transaction costs |
+| Portfolio exposure |
+| Performance by market regime |
+| Performance by score range |
+
+Compare against appropriate benchmarks and simple baseline strategies.
+
+Evaluate bullish opportunities using executable long-only portfolio assumptions.
+
+Evaluate bearish opportunities separately using forward-return research or explicitly supported short-trading instruments.
+
+Do not assume overnight short selling of ordinary Indian cash-market equities is automatically available.
+
+Use time-based training, validation and untouched test periods.
+
+If optimizing weights, use walk-forward validation.
+
+Do not optimize parameters using the final test period.
+
+## 19. Ranking accuracy evaluation
+
+Evaluate whether higher confluence scores genuinely correspond to better future outcomes.
+
+For each historical scan date, record subsequent stock returns over:
+
+- 3 trading days.
+- 5 trading days.
+- 10 trading days.
+- 15 trading days.
+- 20 trading days.
+
+Measure:
+
+- Precision among the top 5 stocks.
+- Precision among the top 10 stocks.
+- Average forward returns.
+- Median forward returns.
+- Maximum adverse excursion.
+- Maximum favorable excursion.
+- Rank correlation.
+- Performance by score bucket.
+- Performance by indicator combination.
+- Performance after estimated transaction costs.
+
+Compare the highest-ranked stocks against lower-ranked stocks and market benchmarks.
+
+Test whether each indicator adds useful information through ablation studies.
+
+Do not interpret correlated trend indicators as five independent sources of evidence.
+
+Do not introduce machine learning until the deterministic baseline has been validated.
+
+## 20. Indicator parity testing
+
+This section is critical.
+
+Before considering the algorithm complete, validate every implemented module against TradingView reference results.
+
+Support importing reference CSV data containing:
+
+- Original daily OHLCV.
+- Benchmark close.
+- TradingView indicator values.
+- TradingView event flags.
+- TradingView trend states.
+
+Use exactly matching inputs, adjustment settings, history start and indicator parameters.
+
+Compare:
+
+- EMA.
+- SMA.
+- RSI.
+- ATR.
+- Relative volume.
+- SuperTrend.
+- Mansfield RS.
+- Squeeze Momentum values.
+- Squeeze states.
+- Chandelier stops.
+- Chandelier direction.
+- VCP countdown.
+- VCP pivot.
+- VCP breakout state.
+- Daily Swing Trader PRO entry and exit events.
+
+Use configurable numerical tolerance for floating-point outputs.
+
+Boolean conditions and discrete signal events should match exactly when the inputs and warm-up history match.
+
+Test:
+
+- Missing data.
+- Zero volume.
+- Zero-range candles.
+- New listings.
+- Stock splits.
+- Warm-up behavior.
+- Fresh crossover events.
+- Persistent trade states.
+- Repeated raw signals.
+- Simultaneous stop and target touches.
+- Squeeze release transitions.
+- Chandelier recursive stop behavior.
+- VCP pivot updates.
+
+Display a developer validation report:
+
+```text
+Indicator:
+Reference candles:
+Compared outputs:
+Maximum numerical error:
+Mismatched events:
+Pass / Fail / Not yet verified:
+```
+
+Never claim TradingView parity without actual reference comparison.
+
+## 21. Settings page
+
+Create configurable sections for:
+
+- Market data providers.
+- API limits.
+- Benchmark.
+- Stock universe.
+- Indicator parameters.
+- Indicator weights.
+- Scoring thresholds.
+- Signal recency.
+- Liquidity filters.
+- Data adjustment mode.
+- Squeeze calculation mode.
+- Scan scheduling.
+- Backtesting costs.
+
+Provide a reset-to-original-defaults button for every indicator.
+
+Changes to parameters must create a new configuration version.
+
+Original source mode and experimental mode must be clearly distinguished.
+
+## 22. Security and licensing
+
+This is a personal research application.
+
+Protect private dashboard access.
+
+Do not make imported market datasets publicly accessible.
+
+Respect all provider data usage and redistribution restrictions.
+
+Preserve the original source code attribution and applicable licence obligations.
+
+Specifically:
+
+- Daily Swing Trader PRO: supplied MPL-2.0 notice.
+- Chandelier Exit: supplied GPL-3.0 notice.
+- LazyBear: preserve author attribution and verify applicable terms.
+- Mansfield RS: preserve source attribution and verify applicable terms.
+- VCP-Minervini: preserve source attribution and verify applicable terms.
+
+Keep source ports modular.
+
+Include a THIRD_PARTY_NOTICES file.
+
+Review licence compatibility before distributing the application or source code.
+
+## 23. Suggested file organization
+
+```text
+marketlens/
+├── src/
+│   ├── components/
+│   ├── pages/
+│   │   ├── Dashboard
+│   │   ├── StockDetails
+│   │   ├── MarketScanner
+│   │   ├── Backtesting
+│   │   ├── DataQuality
+│   │   └── Settings
+│   ├── hooks/
+│   └── types/
+│
+├── server/
+│   ├── providers/
+│   │   ├── tejhq.ts
+│   │   ├── yahoo.ts
+│   │   ├── alphaVantage.ts
+│   │   ├── eodhd.ts
+│   │   └── csvImport.ts
+│   │
+│   ├── quant/
+│   │   ├── primitives/
+│   │   ├── indicators/
+│   │   │   ├── dailySwingPro.ts
+│   │   │   ├── mansfieldRS.ts
+│   │   │   ├── squeezeMomentum.ts
+│   │   │   ├── chandelierExit.ts
+│   │   │   └── vcpMinervini.ts
+│   │   ├── ranking/
+│   │   └── backtesting/
+│   │
+│   ├── validation/
+│   ├── database/
+│   ├── jobs/
+│   └── routes/
+│
+├── reference/
+│   └── pine-scripts/
+│
+├── tests/
+│   ├── indicators/
+│   ├── parity/
+│   ├── providers/
+│   └── ranking/
+│
+├── .env.example
+├── THIRD_PARTY_NOTICES
+└── README.md
+```
+
+## 24. Implementation priorities
+
+Implement in this order.
+
+PHASE 1 — Data foundation
+
+- Create full-stack project.
+- Implement database.
+- Implement CSV import.
+- Implement API provider interface.
+- Obtain historical stock and benchmark data.
+- Implement validation and incremental data updates.
+
+PHASE 2 — Quantitative indicator engine
+
+- Implement mathematical primitives.
+- Port all five Pine Scripts.
+- Implement persistent state handling.
+- Write unit tests.
+- Implement TradingView reference comparison.
+
+PHASE 3 — Ranking engine
+
+- Implement directional strengths.
+- Implement weighted scores.
+- Implement agreement and conflict rules.
+- Implement daily stock universe scanning.
+- Store historical rankings.
+
+PHASE 4 — Dashboard
+
+- Create bullish and bearish ranked columns.
+- Create real stock search.
+- Add stock analysis pages.
+- Add financial charts.
+- Add filters and exports.
+
+PHASE 5 — Validation
+
+- Run historical backtests.
+- Evaluate ranking quality.
+- Test transaction cost sensitivity.
+- Test provider failures.
+- Validate incomplete scan handling.
+- Produce indicator parity reports.
+
+PHASE 6 — Production preparation
+
+- Configure persistent storage.
+- Secure environment variables.
+- Implement reliable scheduling.
+- Document deployment.
+- Add authentication and error monitoring.
+
+## 25. Final acceptance criteria
+
+The application is complete only when:
+
+1. It can import real historical daily OHLCV data.
+2. It can fetch new completed market candles through at least one verified provider.
+3. It can evaluate all five original indicator algorithms.
+4. It can scan the complete configured stock universe.
+5. It can rank bullish and bearish stocks independently.
+6. It can explain every score through actual calculations.
+7. It distinguishes fresh signals from persistent states.
+8. It does not fabricate unavailable data.
+9. It supports historical research and realistic backtesting.
+10. It reports data coverage and scan failures.
+11. It preserves original indicator logic and author notices.
+12. All available API integrations and numerical calculations have been tested.
+13. Any unverified TradingView compatibility is explicitly labelled.
+14. The UI is connected to the actual backend.
+15. No API secrets are exposed.
+
+Do not stop after creating a visually impressive dashboard.
+
+Prioritize numerical correctness, reproducibility, data integrity and transparent ranking above visual decoration.
+
+Start implementing the application now. Where API credentials or external reference data are missing, implement the required interfaces, import workflows and connection settings, and clearly report what remains unverified.

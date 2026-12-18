@@ -1,0 +1,43 @@
+THIRD-PARTY NOTICES AND INDICATOR ATTRIBUTIONS
+===============================================
+
+MarketLens preserves original indicator logic, author attributions, and open-source
+license notices for the five quantitative indicator modules ported into TypeScript:
+
+1. Daily Swing Trader PRO v3.2
+   - Author: jcking48
+   - License: Mozilla Public License 2.0 (MPL-2.0)
+   - Source Reference: TradingView Pine Script v5/v6 implementation
+   - Notice: This Source Code Form is subject to the terms of the Mozilla Public
+     License, v. 2.0. If a copy of the MPL was not distributed with this file,
+     You can obtain one at https://mozilla.org/MPL/2.0/.
+
+2. Chandelier Exit
+   - Author: everget
+   - License: GNU General Public License v3.0 (GPL-3.0)
+   - Source Reference: TradingView Pine Script implementation by everget
+   - Notice: Preserves recursive trailing stop state and direction initialization
+     semantics under GPL-3.0 terms.
+
+3. Squeeze Momentum Indicator
+   - Author: LazyBear
+   - Attribution: Original TradingView Pine Script by LazyBear
+   - Notes: Supports both EXACT_SOURCE mode (preserving the original Keltner
+     multiplier on standard deviation) and CORRECTED mode (using BB multiplier).
+     Verify applicable TradingView / author redistribution terms before public
+     distribution.
+
+4. Mansfield Relative Strength (RSM)
+   - Attribution: Stan Weinstein / TradingView Mansfield RS community scripts
+   - Formula: ((stockClose / benchmarkClose) / SMA(ratio, 200) - 1) * 100
+   - Notes: Preserve source attribution and verify applicable terms.
+
+5. VCP-Minervini v2
+   - Attribution: Mark Minervini Volatility Contraction Pattern (VCP) / v2 Pine Script port
+   - Notes: Bullish-only contraction and pivot breakout logic preserved verbatim;
+     no native bearish entry signal.
+
+6. Supporting Libraries
+   - TradingView Lightweight Charts (Apache-2.0)
+   - TanStack Table & TanStack Query (MIT)
+   - Express, React, Tailwind CSS, Zod, Hyparquet, Lucide React (MIT/ISC)

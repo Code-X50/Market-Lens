@@ -1,0 +1,1304 @@
+# MARKETLENS V2 — EXISTING APPLICATION REFACTOR
+
+## 1. Objective
+
+Act as a senior quantitative developer, financial data engineer, backend performance engineer and full-stack software architect.
+
+Refactor the existing MarketLens application into a lightweight, efficient, accurate daily-timeframe Indian stock market scanner.
+
+Do not rebuild the project from scratch.
+
+First inspect the entire existing codebase, including:
+
+- Frontend.
+- Backend.
+- Database schema.
+- Existing Supabase integration.
+- API provider implementations.
+- Stock universe management.
+- Indicator calculation modules.
+- Ranking algorithms.
+- Scan jobs.
+- Data synchronization.
+- Authentication.
+- Environment variables.
+
+Identify the root causes of API quota exhaustion, incomplete scans, stale market data and empty bullish and bearish rankings.
+
+Preserve all working functionality, existing API credentials, historical market data and authentication.
+
+The application's primary purpose is now:
+
+1. Collect daily OHLCV market data efficiently.
+2. Store historical data persistently.
+3. Evaluate every eligible stock using the five existing Pine Script algorithms.
+4. Calculate bullish and bearish directional scores.
+5. Rank stocks according to their directional strengths.
+6. Display explainable results in two ranked columns.
+
+Do not introduce unrelated features.
+
+---
+
+## 2. Current problems requiring immediate resolution
+
+The application currently demonstrates the following problems:
+
+- Scan completion around 3%.
+- Approximately 87 instruments processed out of 3,009.
+- Zero successfully evaluated stocks in the displayed coverage.
+- TejHQ returning HTTP 429.
+- Yahoo Finance disabled through configuration.
+- EODHD almost exhausting its free quota.
+- Only approximately 250 stocks have sufficient historical candles.
+- Latest available stock and benchmark data are stale.
+- Stock universe count differs between the dropdown and scan progress.
+- Bullish and bearish ranking tables are empty.
+- Excessively restrictive ranking qualification rules.
+- Unnecessary backtesting functionality and application complexity.
+
+Investigate these problems using actual backend logs and database records.
+
+Do not merely hide error messages or modify the UI to appear functional.
+
+---
+
+## 3. Preserve the five original indicator algorithms
+
+The application must continue using these five indicators:
+
+1. Daily Swing Trader PRO v3.2.
+2. Mansfield Relative Strength vs Benchmark.
+3. Squeeze Momentum Indicator by LazyBear.
+4. Chandelier Exit by everget.
+5. VCP-Minervini v2.
+
+Preserve the actual mathematical calculations, default parameters, conditional rules and stateful behavior of the supplied Pine Scripts.
+
+Do not replace the algorithms with simplified approximations.
+
+Do not replace them with third-party technical indicator API outputs.
+
+Do not use Gemini or another LLM to generate trading scores.
+
+All indicator calculations must be deterministic and performed locally in the backend.
+
+Preserve:
+
+- Wilder's ATR and RSI calculations.
+- EMA and SMA calculations.
+- Previous candle references.
+- Pine Script crossover and crossunder semantics.
+- Persistent indicator state.
+- Daily Swing Trader trade-state tracking.
+- Chandelier Exit recursive trailing stops.
+- VCP countdown, pivot and breakout state.
+- Mansfield RS 200-session smoothing period.
+- Squeeze Momentum histogram and squeeze states.
+- Both original-source and corrected Squeeze Momentum calculation modes.
+
+Maintain existing indicator unit tests and add regression tests before modifying their implementations.
+
+The ranking changes described below must not modify the actual indicator calculations.
+
+---
+
+## 4. Remove mandatory ranking qualification criteria
+
+Completely remove the following mandatory stock qualification rules from the default ranking system:
+
+- Minimum score of 65.
+- Minimum three out of four aligned indicators.
+- Minimum directional margin of 15.
+- Mandatory fresh entry signal.
+- Mandatory breakout confirmation.
+- Mandatory high-confluence classification.
+
+Do not exclude stocks simply because they have weak signals or conflicting indicators.
+
+Instead, every successfully evaluated stock must receive:
+
+- Bullish score between 0 and 100.
+- Bearish score between 0 and 100.
+- Net directional score.
+- Indicator agreement count.
+- Directional classification.
+- Explanation of the score.
+
+Use the existing scoring strengths and indicator weights unless a numerical bug is discovered.
+
+Preserve the following initial weights:
+
+| Indicator | Weight |
+|---|---:|
+| Daily Swing Trader PRO | 30 |
+| Mansfield RS | 20 |
+| Squeeze Momentum | 20 |
+| Chandelier Exit | 15 |
+| VCP-Minervini | 15 |
+
+VCP is a bullish-only indicator.
+
+Normalize bearish scores using only the four indicators with native bearish logic.
+
+Do not interpret a failed VCP setup as bearish evidence.
+
+Calculate:
+
+```text
+netDirectionalScore = bullishScore - bearishScore
+```
+
+Classification:
+
+```text
+If bullishScore > bearishScore:
+    classification = BULLISH
+
+Else if bearishScore > bullishScore:
+    classification = BEARISH
+
+Else:
+    classification = NEUTRAL
+```
+
+Compare full-precision scores internally rather than rounded display values.
+
+There must be no mandatory directional margin.
+
+A stock with a bullish score of 35 and bearish score of 30 should still appear in the bullish list.
+
+A stock with a bearish score of 25 and bullish score of 20 should still appear in the bearish list.
+
+Neutral stocks should remain accessible through the Market Scanner page.
+
+Do not assign a directional classification when required indicator data is invalid or unavailable.
+
+Do not force stocks into a ranking by fabricating missing values.
+
+### Confluence labels
+
+Retain descriptive categories for convenience:
+
+| Score | Label |
+|---|---|
+| 90–100 | Very High |
+| 80–89.99 | High |
+| 65–79.99 | Moderate |
+| 50–64.99 | Developing |
+| Below 50 | Weak |
+
+These labels must not exclude stocks from the rankings.
+
+These scores represent rule-based indicator confluence, not the probability of a profitable trade.
+
+### Optional filters
+
+Allow the user to optionally filter by:
+
+- Minimum score.
+- Number of aligned indicators.
+- Directional margin.
+- Fresh signals.
+- Strong Buy.
+- Strong Sell.
+- Signal age.
+- Liquidity.
+- Sector.
+
+All optional qualification filters must be disabled by default.
+
+---
+
+## 5. Separate data synchronization from stock scanning
+
+This is the most important architectural modification.
+
+Currently, scanning appears to initiate excessive market data requests.
+
+Create two completely independent processes.
+
+### Process A: Market Data Synchronization
+
+Responsibilities:
+
+- Download missing historical data.
+- Download the latest completed daily market snapshot.
+- Download missing benchmark data.
+- Process corporate actions.
+- Validate candles.
+- Persist data.
+- Update provider status.
+
+### Process B: Quantitative Stock Scan
+
+Responsibilities:
+
+- Read stored OHLCV candles from the database.
+- Read stored Nifty 50 benchmark candles.
+- Evaluate the five indicators.
+- Calculate directional scores.
+- Rank stocks.
+- Store scan results.
+- Update the frontend.
+
+Process B must not call external market data APIs.
+
+A user should be able to run the quantitative scan repeatedly without consuming market data API quotas.
+
+Create separate frontend buttons:
+
+```text
+Sync Market Data
+
+Run Stock Scan
+```
+
+If the latest completed market data is already synchronized, clicking Sync Market Data should normally perform no redundant requests.
+
+If the data is stale, allow the user to scan the last available valid session while clearly displaying its date.
+
+Never silently present stale rankings as current rankings.
+
+---
+
+## 6. Implement bulk historical data initialization
+
+Do not initialize the historical database by calling individual stock-history endpoints for thousands of stocks.
+
+Use bulk historical datasets.
+
+### Primary historical source
+
+TejHQ Hugging Face dataset:
+
+https://huggingface.co/datasets/tejhq/indian-markets
+
+Inspect its current README, file tree, schema, adjustment methodology and usage conditions.
+
+Implement a bulk Parquet ingestion pipeline.
+
+Import approximately 750 completed daily candles per stock wherever available.
+
+Support partitioned historical data imports so the system does not need to download unnecessary historical years.
+
+Use streaming or chunked file processing.
+
+Do not load massive datasets into browser memory.
+
+Use server-side processing.
+
+Import:
+
+- NSE stock identifiers.
+- Daily open.
+- Daily high.
+- Daily low.
+- Daily close.
+- Volume.
+- Trading dates.
+- Corporate actions.
+- Adjustment information.
+- Symbol history.
+
+Use existing historical records instead of downloading them again.
+
+Use database upserts and unique constraints to prevent duplicate candles.
+
+### Additional historical dataset
+
+Evaluate this repository:
+
+https://github.com/aswinv90/indian-market-historical-data
+
+Use it only if:
+
+- Its current data usage terms permit the intended personal research application.
+- Its data schema can be validated.
+- Its timestamps and price adjustments are compatible.
+- Its historical stock or index values are reliable enough for the intended use.
+
+Treat it as an optional historical import source rather than an independent guaranteed market-data service.
+
+Do not assume that a source-code licence automatically grants rights to redistribute exchange market data.
+
+### Historical import interface
+
+Create a dedicated initialization section:
+
+```text
+Initialize Historical Database
+
+Source
+Historical Date Range
+Import Progress
+Stocks Imported
+Candles Imported
+Failed Records
+Benchmark Coverage
+Estimated Database Size
+```
+
+Allow interrupted imports to resume.
+
+Once initialized, do not repeat the full historical import during normal daily operation.
+
+---
+
+## 7. Optimize TejHQ API integration
+
+Inspect the existing TejHQ implementation.
+
+Identify whether HTTP 429 errors originate from:
+
+- Excessive concurrency.
+- Individual stock requests.
+- Incorrect authentication headers.
+- Repeated status polling.
+- Daily quota exhaustion.
+- Minute-level rate limits.
+- Duplicate requests.
+- Automatic retries.
+- Shared-IP rate limitations.
+
+Use documented endpoints only.
+
+Read:
+
+https://tejhq.dev/docs
+
+https://tejhq.dev/data-terms
+
+https://api.tejhq.dev/openapi.yaml
+
+Implement paginated full-market daily snapshots using the currently supported endpoint and documented parameters.
+
+Prefer retrieving an entire page of market data over individual stock requests.
+
+If the documented maximum page size is 200 stocks, use 200.
+
+Do not assume that one snapshot request returns the complete market.
+
+Process all pages until the reported total is covered.
+
+Deduplicate results across pages.
+
+Track incomplete pagination and resume from the last successful page.
+
+Fetch only missing trading sessions.
+
+Do not download the entire historical series for every stock each day.
+
+Use the provider's status endpoint sparingly to determine the latest available market date.
+
+Cache status responses.
+
+If HTTP 429 occurs:
+
+- Read Retry-After and quota headers where available.
+- Stop sending requests to that provider temporarily.
+- Record the reason.
+- Preserve completed work.
+- Resume only when permitted by the provider.
+- Use other permitted providers for genuinely missing data.
+
+Do not rotate accounts, API keys or IP addresses to circumvent limits.
+
+Never label the TejHQ quota as unlimited.
+
+Display the actual documented plan limit and observed remaining quota, when available.
+
+---
+
+## 8. Add NSE Bhavcopy bulk import
+
+Implement support for the official NSE daily cash-market Bhavcopy, including the current UDiFF format.
+
+Official source:
+
+https://www.nseindia.com/all-reports
+
+A daily Bhavcopy contains market records for many securities in a single file.
+
+Support:
+
+- ZIP upload.
+- CSV upload.
+- Multiple daily files.
+- Historical date-range import.
+- Automatic schema identification.
+- Current and supported legacy formats.
+
+Normalize:
+
+- Symbol.
+- ISIN.
+- Trading series.
+- Session date.
+- Open.
+- High.
+- Low.
+- Close.
+- Volume.
+
+Filter the records to the configured eligible equity universe.
+
+Do not confuse the last traded price with the official closing price.
+
+Where automatic retrieval is permitted, implement an approved bulk-download mechanism.
+
+Where automatic retrieval is prohibited or unavailable, retain manual upload functionality.
+
+Do not scrape restricted endpoints or bypass access controls.
+
+A single successfully imported Bhavcopy should update all covered stocks for that trading session.
+
+Do not request the same stocks individually after their candles have been imported successfully.
+
+---
+
+## 9. Enable Yahoo Finance as an optional fallback
+
+The current application shows:
+
+```text
+ENABLE_YAHOO_FINANCE=false
+```
+
+Inspect why the provider is disabled.
+
+Allow Yahoo Finance to be enabled from the Settings page or server-side configuration.
+
+Use it only for permitted personal research.
+
+Support:
+
+- NSE daily historical OHLCV.
+- Missing daily candles.
+- Nifty 50 benchmark history.
+- Limited targeted stock-history recovery.
+
+Examples:
+
+```text
+RELIANCE.NS
+TCS.NS
+INFY.NS
+HDFCBANK.NS
+^NSEI
+```
+
+Use a compatible server-side implementation for the existing runtime.
+
+Do not introduce a separate Python backend unless necessary.
+
+If using a multi-symbol library method, do not assume that downloading 100 symbols equals one upstream HTTP request.
+
+Track actual network usage where measurable.
+
+Use conservative concurrency and caching.
+
+Yahoo Finance is unofficial access and does not provide a guaranteed unlimited API.
+
+Do not use it aggressively to download thousands of symbols every day.
+
+Do not enable it if applicable terms prohibit the intended use.
+
+---
+
+## 10. Add BharatStock as an optional provider
+
+Evaluate:
+
+https://bharatstockapi.com/
+
+Documentation:
+
+https://bharatstockapi.com/reference
+
+Environment variable:
+
+```text
+BHARATSTOCK_API_KEY
+```
+
+Its currently advertised free tier provides approximately 60 requests per day and one year of history.
+
+Verify the current quota before enabling the integration.
+
+Use only for functions explicitly permitted by its free-tier terms.
+
+Potential uses include:
+
+- Targeted missing stock data.
+- Symbol mapping.
+- Missing recent daily candles.
+- Benchmark data where supported.
+- Selective latest-price validation.
+
+Do not automatically enable it for restricted quantitative model evaluation or backtesting.
+
+Inspect whether the provider supports a suitable batch endpoint.
+
+A batch quote endpoint returning closing prices alone is not a replacement for complete OHLCV data.
+
+Do not create synthetic open, high, low or volume values from a quote.
+
+Store the API key securely in AI Studio Secrets or existing server-side environment variables.
+
+---
+
+## 11. Retain EODHD and Alpha Vantage for selective use
+
+Do not use these providers as full-market scanning sources.
+
+### EODHD
+
+Use for:
+
+- Targeted missing-stock recovery.
+- Supported historical instruments.
+- Selective validation.
+
+Respect the existing free-tier daily limit.
+
+### Alpha Vantage
+
+Use for:
+
+- Selective data validation.
+- Supported Indian securities only.
+- Exceptional recovery cases.
+
+Verify the exact exchange and symbol mapping.
+
+Do not substitute BSE candles for NSE candles.
+
+Do not send automatic requests to these providers for every successfully downloaded candle.
+
+Do not make multiple provider requests when valid data already exists.
+
+---
+
+## 12. Create a quota-aware data provider manager
+
+Replace simplistic API fallback logic with a centralized provider manager.
+
+Each provider must expose capabilities including:
+
+```typescript
+interface ProviderCapabilities {
+  supportsHistoricalOHLCV: boolean;
+  supportsDailySnapshot: boolean;
+  supportsBatchQuotes: boolean;
+  supportsIndexHistory: boolean;
+  supportsCorporateActions: boolean;
+  supportsNSE: boolean;
+  supportsBSE: boolean;
+  maxPageSize: number | null;
+  dailyQuota: number | null;
+  minuteQuota: number | null;
+}
+```
+
+Track:
+
+- Provider name.
+- Authentication status.
+- Last successful request.
+- Latest available session.
+- Daily requests consumed.
+- Remaining quota where known.
+- Failed requests.
+- HTTP 429 count.
+- Cooldown expiry.
+- Cache hits.
+- Data coverage.
+
+Provider routing must be based on data requirements.
+
+### Historical data priority
+
+1. Existing database.
+2. Bulk TejHQ historical dataset.
+3. Permitted historical file imports.
+4. Optional verified historical datasets.
+5. Individual API requests only for unresolved gaps.
+
+### Daily market data priority
+
+1. Existing database if the required session is complete.
+2. TejHQ paginated daily market snapshot.
+3. Permitted NSE Bhavcopy import or retrieval.
+4. Targeted missing-data provider.
+5. Queue unresolved instruments for later synchronization.
+
+### Benchmark data priority
+
+1. Existing benchmark database.
+2. Permitted Nifty Indices historical imports.
+3. Yahoo Finance Nifty 50 where permitted.
+4. Another verified index-data provider.
+
+### Data validation priority
+
+1. Local schema checks.
+2. OHLC consistency checks.
+3. Trading calendar checks.
+4. Corporate action checks.
+5. External provider validation for suspicious or sampled records.
+
+Do not validate all stocks using every provider.
+
+Do not interpret agreement between two providers as proof of accuracy if they both originate from the same exchange feed.
+
+---
+
+## 13. Implement persistent caching and incremental synchronization
+
+Use the existing Supabase or persistent database integration.
+
+Do not discard the historical candles after each scan.
+
+Do not recreate the database during application startup.
+
+Maintain unique candle identifiers based on:
+
+```text
+instrument_id
+session_date
+adjustment_mode
+```
+
+Maintain a synchronization watermark for:
+
+- Entire market.
+- Individual instrument.
+- Benchmark index.
+- Corporate actions.
+- Historical imports.
+
+Example:
+
+```text
+Database latest completed session: December 14
+
+Provider latest completed session: December 15
+
+Required synchronization:
+Download December 15 only.
+```
+
+If all required December 15 records already exist, do not download them again.
+
+When multiple users or frontend actions request the same data, use request deduplication and shared job locks.
+
+Prevent multiple simultaneous market synchronization jobs.
+
+Use idempotent ingestion.
+
+Add explicit cache invalidation only when:
+
+- A historical candle is corrected.
+- A corporate action requires price adjustment.
+- The user explicitly requests a data rebuild.
+- A missing session is discovered.
+
+---
+
+## 14. Optimize indicator calculations
+
+All five indicators use the same OHLCV history.
+
+Load each stock's historical candles only once per evaluation.
+
+Reuse shared mathematical calculations.
+
+For example:
+
+```text
+ATR(14)
+ATR(22)
+EMA(10)
+EMA(21)
+EMA(50)
+SMA(50)
+SMA(200)
+RSI(14)
+RVOL(20)
+```
+
+If two indicators require exactly the same primitive with identical parameters and semantics, calculate it once and reuse it.
+
+Do not combine calculations with different parameters or definitions.
+
+Load benchmark history once per scan and share it across all Mansfield RS evaluations.
+
+Do not fetch Nifty 50 data separately for every stock.
+
+Process stocks in bounded batches.
+
+Use worker threads or suitable server-side parallel processing if profiling demonstrates that this improves performance.
+
+Avoid excessive database queries.
+
+Use bulk reads and bulk writes.
+
+### Incremental indicator state
+
+Where mathematical equivalence has been verified, persist state required for incremental calculations.
+
+Examples:
+
+- Previous EMA.
+- Wilder smoothing state.
+- Previous Chandelier trailing stops.
+- Previous Chandelier direction.
+- Daily Swing Trader active trade state.
+- VCP countdown.
+- VCP pivot.
+- VCP breakout state.
+
+On the next trading day, update the existing state using the new candle.
+
+When parameters change, historical data is corrected or corporate actions modify the history, invalidate affected cached indicator states and replay the necessary history.
+
+If incremental calculation cannot be proven equivalent to a full historical replay, use full local replay instead.
+
+Numerical accuracy takes priority over computational optimization.
+
+---
+
+## 15. Fix historical data eligibility
+
+Do not automatically exclude all stocks with fewer than 750 candles.
+
+Use 750 candles as a preferred initialization target, not a mandatory requirement.
+
+The actual minimum requirement must depend on the five algorithms, including:
+
+- Mansfield RS 200 valid aligned daily observations.
+- Previous observations needed for crossover evaluation.
+- Daily Swing Trader SMA200.
+- Indicator-specific warm-up requirements.
+- Stateful calculation history.
+
+Stocks with adequate valid history should be evaluated.
+
+Clearly label reduced warm-up confidence where appropriate.
+
+For stocks with insufficient history, display:
+
+```text
+Insufficient history for full five-indicator evaluation
+```
+
+Do not assign a zero score merely because historical data is missing.
+
+Do not silently substitute missing values.
+
+Remove minimum price and liquidity exclusions from default ranking eligibility.
+
+Retain these as optional user filters.
+
+Exclude non-equity instruments and invalid or delisted instruments according to the configured universe.
+
+---
+
+## 16. Optimize storage usage
+
+Since the application no longer requires a full backtesting infrastructure, do not store unnecessary decades of historical data.
+
+Suggested default:
+
+- Approximately three years of daily OHLCV history.
+- Latest indicator results.
+- Latest complete ranking snapshot.
+- Configurable recent ranking history.
+- Required indicator state.
+- Data quality logs.
+- Corporate action records.
+
+Check actual database capacity before importing data.
+
+Do not assume the existing free database tier has unlimited storage.
+
+Use efficient schemas, appropriate indexes and bulk database operations.
+
+Avoid storing the same full candle history separately for each indicator.
+
+Avoid storing large duplicated JSON responses.
+
+Support compressed historical files or an appropriate persistent object store if required.
+
+Do not automatically delete existing historical data without user approval.
+
+---
+
+## 17. Redesign the main dashboard
+
+Retain the existing professional dark financial-terminal design.
+
+Simplify the navigation to:
+
+```text
+Dashboard
+Market Scanner
+Watchlist
+Data & APIs
+Settings
+```
+
+Remove Backtesting from the main navigation.
+
+### Dashboard summary
+
+Display:
+
+- Latest completed market session.
+- Latest synchronized market session.
+- Nifty 50 benchmark value and date.
+- Total eligible stocks.
+- Successfully evaluated stocks.
+- Bullish stocks.
+- Bearish stocks.
+- Neutral stocks.
+- Stocks with insufficient history.
+- Stocks with invalid data.
+- Last synchronization.
+- Last quantitative scan.
+- Data coverage percentage.
+- External API requests used.
+
+Ensure the selected universe count matches the scan denominator.
+
+Do not display different counts without explaining their meaning.
+
+### Main layout
+
+Display two side-by-side columns.
+
+LEFT:
+
+BULLISH STOCK RANKINGS
+
+RIGHT:
+
+BEARISH STOCK RANKINGS
+
+Each column must display:
+
+| Rank | Stock | Price | Score | Agreement | Latest Signal |
+|---|---|---|---|---|---|
+
+Sort the bullish column by bullish score descending.
+
+Sort the bearish column by bearish score descending.
+
+Show all successfully evaluated stocks classified in that direction.
+
+Use pagination or virtualization.
+
+Provide a Top 10, Top 25, Top 50 and All option.
+
+Each row should show:
+
+- Symbol.
+- Current daily closing price.
+- Daily percentage change.
+- Directional score.
+- Opposite-direction score.
+- Net directional score.
+- Five indicator status badges.
+- Signal freshness.
+- Data session date.
+
+Example:
+
+```text
+#1  RELIANCE
+Bullish Score: 84.5
+Bearish Score: 10.0
+
+Daily Swing: Bullish
+Mansfield RS: Positive
+Squeeze Momentum: Bullish
+Chandelier Exit: Bullish
+VCP: Developing
+```
+
+Use actual data only.
+
+Do not create placeholder market opportunities.
+
+---
+
+## 18. Improve individual stock analysis
+
+Clicking any stock should open its analysis page using existing database records.
+
+Do not trigger unnecessary market API calls.
+
+Display:
+
+- Daily candlestick chart.
+- Volume.
+- Daily Swing Trader overlays.
+- Mansfield RS histogram.
+- Squeeze Momentum histogram.
+- Chandelier trailing stop.
+- VCP pivot and setup state.
+- Original indicator events.
+- Bullish and bearish score contributions.
+- Passed and failed conditions.
+- Signal age.
+- Actual available risk levels.
+- Data source and session date.
+
+Retain the original stop-loss and target calculations from Daily Swing Trader PRO.
+
+Do not fabricate price targets when no valid entry event exists.
+
+Include a manual Refresh Stock Data action only for explicit missing-data recovery.
+
+---
+
+## 19. Simplify Data & APIs page
+
+Replace the current overly technical interface with three sections.
+
+### A. Provider status
+
+Show:
+
+- Provider.
+- Enabled or disabled.
+- Connection status.
+- Requests used.
+- Daily quota.
+- Remaining quota.
+- Latest available session.
+- Current cooldown.
+- Last error.
+
+Differentiate:
+
+```text
+API KEY CONFIGURED
+CONNECTION VERIFIED
+RATE LIMITED
+QUOTA EXHAUSTED
+DISABLED
+DATA UNAVAILABLE
+STALE DATA
+```
+
+An API key being present does not automatically mean that the connection is working.
+
+### B. Historical database
+
+Show:
+
+- Total stored candles.
+- Number of covered stocks.
+- Stocks with sufficient history.
+- Stocks with incomplete history.
+- Benchmark coverage.
+- Latest stored trading session.
+- Database size.
+
+Provide:
+
+```text
+Import Historical Dataset
+Import NSE Bhavcopy
+Import Benchmark CSV
+Recover Missing Data
+```
+
+### C. Synchronization and scan jobs
+
+Show separate progress for:
+
+```text
+Market Data Synchronization
+
+Historical Data Initialization
+
+Quantitative Stock Scan
+```
+
+The stock evaluation job must not stop simply because a market data provider has exhausted its quota.
+
+It should continue evaluating every eligible stock with sufficient stored data for the selected common session.
+
+Clearly separate complete and partial coverage.
+
+---
+
+## 20. Remove unnecessary features
+
+Remove the following features from the active application:
+
+- Backtesting page.
+- Portfolio backtesting.
+- Historical strategy optimization.
+- Equity curve simulation.
+- Transaction cost simulation.
+- Historical profit-factor calculations.
+- Machine learning modules.
+- Automated trade execution.
+- Intraday data.
+- News sentiment analysis.
+- Redundant provider calls.
+- Unnecessary market-data polling.
+
+Remove unused frontend routes, dependencies and backend services where safe.
+
+Archive or disable existing backtesting-related code before permanently deleting it.
+
+Do not perform destructive database migrations without approval.
+
+Do not remove historical OHLCV data.
+
+Do not remove Daily Swing Trader's original stateful trade-tracking calculations, as those are part of the supplied indicator logic rather than a separate backtesting feature.
+
+Preserve indicator unit tests and numerical verification infrastructure.
+
+---
+
+## 21. Implement automatic daily synchronization
+
+The entire application operates exclusively on the 1D timeframe.
+
+There is no need to update indicators continuously throughout the trading session.
+
+Use the actual exchange trading calendar.
+
+Schedule data synchronization after final EOD data becomes available.
+
+Suggested default:
+
+```text
+21:30 IST:
+Check whether the completed session is available.
+
+If available:
+    Download missing daily candles.
+    Download missing benchmark candles.
+    Validate and store the data.
+    Execute quantitative scan.
+    Store ranking results.
+
+If unavailable:
+    Schedule a bounded retry.
+
+Next morning:
+    Attempt recovery of any still-missing session.
+```
+
+Do not repeatedly poll every few seconds.
+
+Do not run market synchronization on weekends or exchange holidays unless recovering missing historical data.
+
+If AI Studio's deployment environment does not support reliable scheduled jobs, implement a secure scheduled endpoint and document how to configure a compatible free scheduler.
+
+Do not simulate production scheduling with a browser timer.
+
+---
+
+## 22. Protect existing authentication and API credentials
+
+Preserve the existing authentication mechanism.
+
+Preserve the current:
+
+```text
+MARKETLENS_ADMIN_PASSCODE
+```
+
+Preserve all previously configured API credentials and database connections.
+
+Do not reset the researcher passcode.
+
+Do not require the user to enter existing API keys again.
+
+Add only genuinely new secret requirements.
+
+For example:
+
+```text
+BHARATSTOCK_API_KEY
+ENABLE_YAHOO_FINANCE
+```
+
+Keep all credentials server-side.
+
+Never display complete API keys in the frontend or logs.
+
+---
+
+## 23. Data integrity and testing
+
+Before reporting implementation as complete, test the following.
+
+### Test A: Scan without external APIs
+
+Disable all external providers.
+
+Run a stock scan using stored historical data.
+
+Expected result:
+
+- All stocks with sufficient valid stored data are evaluated.
+- Zero external market-data API requests are made.
+- Rankings are generated.
+- Provider failures do not stop local calculations.
+
+### Test B: Repeat scan
+
+Run the same scan twice without changing the dataset.
+
+Expected result:
+
+- No external market-data API calls.
+- Identical deterministic indicator results.
+- Identical rankings for the same configuration.
+
+### Test C: Bulk market update
+
+Import one valid NSE Bhavcopy containing multiple securities.
+
+Expected result:
+
+- All covered stocks receive their daily candle.
+- No duplicate records.
+- No redundant individual stock requests.
+
+### Test D: API rate-limit handling
+
+Simulate HTTP 429 from TejHQ.
+
+Expected result:
+
+- Provider enters cooldown.
+- No uncontrolled retry loop.
+- Existing data remains intact.
+- Local stock evaluation continues.
+- Missing instruments are queued.
+
+### Test E: Low-score stock ranking
+
+Use valid indicator results with:
+
+```text
+Bullish score: 35
+Bearish score: 25
+Aligned indicators: 2
+```
+
+Expected result:
+
+The stock appears in the bullish ranking despite failing the previous qualification criteria.
+
+### Test F: Bearish stock ranking
+
+Use valid indicator results with:
+
+```text
+Bullish score: 20
+Bearish score: 30
+```
+
+Expected result:
+
+The stock appears in the bearish ranking.
+
+### Test G: Neutral and invalid data
+
+Confirm that:
+
+- Equal directional scores produce a neutral classification.
+- Missing indicator data produces an incomplete-data classification.
+- Invalid records are not converted into trading opportunities.
+
+### Test H: Original indicator compatibility
+
+Compare indicator outputs before and after the refactor using identical historical inputs.
+
+Expected result:
+
+All five original mathematical algorithms produce equivalent results.
+
+### Test I: Corporate actions
+
+Confirm stock splits and bonuses do not create artificial technical signals due to incompatible historical price adjustments.
+
+---
+
+## 24. Final acceptance requirements
+
+The refactor is successful when:
+
+1. The application no longer requires a minimum bullish or bearish qualification score.
+2. Every stock with sufficient valid data receives both directional scores.
+3. Bullish and bearish rankings display all directionally classified stocks.
+4. The five original Pine Script algorithms remain unchanged mathematically.
+5. Historical data is imported using bulk datasets where possible.
+6. Daily synchronization uses bulk market snapshots or permitted files.
+7. Quantitative scanning consumes zero external market-data API calls.
+8. Repeated scans reuse stored market data.
+9. Benchmark history is shared across all stocks.
+10. API quota exhaustion does not terminate local stock evaluation.
+11. Provider limits and errors are reported accurately.
+12. Existing credentials and historical records are preserved.
+13. Backtesting and unnecessary features are removed from the active interface.
+14. Data dates are clearly displayed.
+15. The full eligible stock universe can be evaluated when sufficient data is available.
+16. No fabricated market data or stock opportunities are displayed.
+
+## 25. Implementation order
+
+Implement in the following sequence:
+
+Phase 1:
+Remove mandatory qualification rules and fix ranking classification.
+
+Phase 2:
+Separate market synchronization from quantitative scanning.
+
+Phase 3:
+Implement bulk historical dataset initialization.
+
+Phase 4:
+Implement incremental market updates and persistent caching.
+
+Phase 5:
+Optimize provider usage and add optional verified free providers.
+
+Phase 6:
+Simplify the application and remove backtesting features.
+
+Phase 7:
+Optimize database queries and indicator processing.
+
+Phase 8:
+Run regression tests and verify numerical accuracy.
+
+Start by auditing the existing application and implementing these changes directly in the existing project.
+
+Do not simply describe how the changes could be implemented.
+
+Do not claim a provider works until it has been tested.
+
+At completion, provide a concise development report showing:
+
+- Changes implemented.
+- Existing functionality preserved.
+- API requests before and after optimization.
+- Historical data coverage.
+- Number of stocks successfully evaluated.
+- Ranking results.
+- Tests passed.
+- Remaining issues.
+- New API credentials, if any, required from the user.

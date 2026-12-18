@@ -1,0 +1,8 @@
+{
+  "name": "MarketLens",
+  "description": "Deterministic quantitative swing trading scanner and multi-indicator research terminal for Indian equities (NSE/BSE).",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

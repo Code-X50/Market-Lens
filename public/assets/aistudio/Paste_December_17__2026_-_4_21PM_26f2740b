@@ -1,0 +1,1747 @@
+# MARKETLENS V6
+## Multi-Timeframe Quantitative Swing Trading Engine, TradingView Parity and Data Reliability Upgrade
+
+### 1. Role and primary objective
+
+Act as a senior quantitative developer, financial data engineer, Pine Script specialist, full-stack TypeScript developer and software testing engineer.
+
+You are modifying my existing MarketLens V5 application, which is a deterministic, autonomous Nifty 500 swing trading research platform built using React, TypeScript, Vite, Express, SQLite and multiple market-data providers.
+
+Do not build a new application from scratch.
+
+First inspect the complete existing repository, including:
+
+- Frontend components and services.
+- Backend API routes.
+- Quantitative indicator engine.
+- Stock scanning engine.
+- Database schema and migrations.
+- Market-data providers.
+- Historical data importers.
+- NSE session engine.
+- Automation scheduler.
+- Signal scoring and ranking algorithms.
+- Trade state management.
+- Existing TradingView parity functionality.
+- Automated tests.
+- Environment configuration.
+- Deployment configuration.
+
+Understand how all modules interact before making changes.
+
+The upgrade has two primary objectives:
+
+1. Replace the existing five-indicator quantitative engine with the six original TradingView indicators provided below.
+2. Permanently resolve the discrepancies between MarketLens-generated signals and the corresponding TradingView indicators.
+
+Preserve the existing working application, frontend design, data providers, search functionality, watchlists, historical data, autonomous synchronization and Nifty 500 scanning capabilities.
+
+Do not make unnecessary architectural or visual changes.
+
+Rename the upgraded quantitative engine MarketLens V6 Multi-Timeframe Engine.
+
+---
+
+## 2. Replace the existing indicator engine
+
+Remove Squeeze Momentum from all active V6 signal calculations, directional classifications, opportunity scores, indicator badges and trading decisions.
+
+Preserve historical V5 scan records for audit purposes. Do not delete existing historical market data.
+
+Implement exactly the following six original indicators:
+
+1. Daily Swing Trader PRO v3.2 — jcking48.
+2. OAT Minervini PRO v5 — Dynamic VCP Pivot.
+3. Support and Resistance Signals MTF — LuxAlgo.
+4. Mansfield Relative Strength Original Version — stageanalysis.
+5. Chandelier Exit — everget.
+6. Minervini VCP with Breakout, Exit and EMA Filter — VCP Minervini v2.
+
+Use the original supplied Pine Script source codes as the authoritative specification.
+
+Do not substitute generic versions of the indicators found in other repositories.
+
+Do not reconstruct an indicator from its name or public description when the original source code is available.
+
+For every indicator, inspect:
+
+- Mathematical calculations.
+- Input defaults.
+- Lookback periods.
+- Pine Script initialization behaviour.
+- Recursive variables.
+- Historical indexing.
+- Missing-value handling.
+- Signal conditions.
+- Signal transitions.
+- Persistent trade states.
+- Exit conditions.
+- Pivot confirmation delays.
+- Alert conditions.
+- Timeframe requirements.
+
+Document any behaviour that cannot be reproduced exactly.
+
+Preserve all applicable copyright notices, attribution and licensing requirements. Review the MPL-2.0, GPL-3.0, CC BY-NC-SA 4.0 and any other applicable source licenses before distributing or commercially using derivative implementations. Do not assume that publicly visible source code is unrestricted.
+
+---
+
+## 3. Introduce two calculation modes
+
+This requirement is mandatory.
+
+### Mode A: EXACT_SOURCE
+
+The purpose of this mode is to reproduce the behaviour of the original TradingView Pine Script as accurately as possible.
+
+Requirements:
+
+- Preserve original mathematical formulas.
+- Preserve default indicator parameters.
+- Preserve historical indexing.
+- Preserve state initialization.
+- Preserve recursive calculations.
+- Preserve original signal-generation conditions.
+- Preserve original pivot behaviour.
+- Preserve original exit behaviour.
+- Preserve original threshold comparisons, including strict and inclusive comparisons.
+- Do not silently fix apparent logical errors.
+- Do not silently optimize parameters.
+- Use the original timeframe configuration for the selected parity test.
+- Report known limitations separately.
+
+For source scripts that generate temporary intrabar signals, compare their confirmed-bar outputs unless the comparison explicitly tests intrabar execution.
+
+The EXACT_SOURCE engine must serve as the mathematical reference implementation.
+
+### Mode B: ENHANCED_MULTI_TIMEFRAME
+
+This is the proposed operational research engine used by MarketLens V6.
+
+This mode may:
+
+- Correct identified source-code limitations.
+- Use appropriate timeframes for different indicators.
+- Add market-data validation.
+- Add signal freshness checks.
+- Introduce improved trade lifecycle management.
+- Introduce explicit setup invalidation.
+- Prevent misleading opportunity classifications.
+- Combine multiple technical analysis modules.
+
+Every modification from EXACT_SOURCE must be documented and versioned.
+
+Enhanced outputs are not expected to be identical to original TradingView outputs when their formulas, timeframes or signal rules differ.
+
+Never label an enhanced signal as an exact original Pine Script signal.
+
+Allow users to inspect original and enhanced indicator results separately.
+
+---
+
+## 4. Multi-timeframe architecture
+
+The existing application incorrectly relies heavily on 30-minute adaptations of indicators that were originally designed for longer timeframes.
+
+Replace this approach with a configurable multi-timeframe architecture.
+
+Support the following canonical timeframes:
+
+- 30 minutes.
+- 1 hour, if useful for validation.
+- 2 hours.
+- Daily.
+- Weekly.
+
+Use the following proposed default operational configuration:
+
+| Indicator | Primary timeframe | Secondary timeframe |
+|---|---|---|
+| Daily Swing Trader PRO | Daily | 30M and 2H tactical adaptations |
+| OAT Minervini PRO | Daily | None |
+| LuxAlgo Support and Resistance | 2H | Daily and weekly |
+| Mansfield Relative Strength | Weekly | Optional daily adaptation |
+| Chandelier Exit | 2H | Optional 30M and daily |
+| VCP Minervini v2 | Daily | Optional 30M adaptation |
+
+These defaults are research hypotheses and must remain configurable.
+
+Do not claim these timeframes are optimal until historical validation has been completed.
+
+Separate the scan frequency from the indicator timeframe.
+
+The application must continue scanning the complete Nifty 500 universe every 30 minutes during NSE market hours.
+
+However:
+
+- Weekly indicators should use the latest eligible completed weekly candle.
+- Daily indicators should use the latest eligible completed daily candle.
+- Two-hour indicators should use the latest completed two-hour candle.
+- Thirty-minute indicators should use the latest completed 30-minute candle.
+
+Do not recalculate a weekly moving average using repeated daily or intraday values.
+
+Do not reinterpret 200 daily candles as 200 intraday candles.
+
+Do not forward-fill an incomplete daily or weekly candle as a finalized higher-timeframe value.
+
+For every calculation record, store:
+
+- Indicator timeframe.
+- Candle start timestamp.
+- Candle end timestamp.
+- Data availability timestamp.
+- Calculation timestamp.
+- Indicator parameters.
+- Source version.
+- Calculation mode.
+- Whether the candle is confirmed.
+- Whether the input data is valid.
+
+Use only information that was available at the scan's evaluation timestamp.
+
+Prevent lookahead bias and historical repainting.
+
+---
+
+## 5. Indicator implementation specifications
+
+### 5.1 Daily Swing Trader PRO v3.2
+
+Implement the complete original source logic.
+
+Default parameters:
+
+- Fast EMA: 10.
+- Pullback EMA: 21.
+- Trend SMA: 50.
+- Major Trend SMA: 200.
+- SuperTrend ATR length: 10.
+- SuperTrend factor: 3.
+- Breakout lookback: 10.
+- Pullback ATR allowance: 0.75.
+- Maximum extension from EMA21: 2 ATR.
+- RSI length: 14.
+- RVOL lookback: 20.
+- Minimum normal RVOL: 1.0.
+- Minimum strong RVOL: 1.2.
+- ATR length: 14.
+- Minimum ATR percentage: 0.75%.
+- Stop lookback: 5.
+- Stop buffer: 0.1 ATR.
+- Target: 2R.
+
+Preserve all original bullish and bearish conditions.
+
+Preserve:
+
+- Bullish breakout.
+- Bullish pullback.
+- Bearish breakdown.
+- Bearish failed rally.
+- Normal BUY.
+- Strong BUY.
+- Normal SELL.
+- Strong SELL.
+- Stop-loss event.
+- Take-profit event.
+- Active trade direction.
+
+The breakout calculation must exclude the current candle where required by the original Pine source.
+
+Implement exact state transitions rather than checking only moving-average direction.
+
+Expose these as separate outputs:
+
+- Bullish trend.
+- Bearish trend.
+- Mixed trend.
+- Raw BUY condition.
+- Raw Strong BUY condition.
+- Raw SELL condition.
+- Raw Strong SELL condition.
+- Fresh BUY event.
+- Fresh SELL event.
+- Active long trade.
+- Active short trade.
+- Last entry event.
+- Last exit event.
+- Entry price.
+- Initial stop loss.
+- Target.
+- Signal timestamp.
+- Signal age.
+
+The last historical BUY signal must never automatically be interpreted as an active BUY opportunity.
+
+Use the daily implementation for stock-level trend and original signal analysis.
+
+Use separately versioned 30M and 2H adaptations for tactical timing, with the daily-only restriction explicitly disabled in those adaptations.
+
+Do not silently lower the original 0.75% ATR threshold or change other parameters just to produce more signals. Evaluate adaptation parameters through backtesting.
+
+---
+
+### 5.2 OAT Minervini PRO v5
+
+Implement all major source modules.
+
+#### Trend Template
+
+Preserve the complete 8-point trend score:
+
+1. Price above EMA150 and EMA200.
+2. EMA150 above EMA200.
+3. EMA200 rising relative to 22 bars ago.
+4. EMA50 above EMA150 and EMA200.
+5. Price at least 25% above its 52-week low.
+6. Price within 25% of its 52-week high.
+7. Relative strength qualification.
+8. Price above EMA50.
+
+Use daily candles and the original 252-bar lookback.
+
+Preserve the Loose, Balanced and Strict relative strength modes.
+
+#### Relative strength
+
+Implement all seven original RS score components.
+
+Include:
+
+- 30-day RS trend.
+- 65-day RS trend.
+- RS above EMA20.
+- RS EMA20 above EMA50.
+- RS EMA20 slope.
+- RS near its historical high.
+- RS leading stock price.
+
+Use Nifty 500 as the proposed operational benchmark instead of the default Thai SET Index.
+
+Preserve benchmark configurability for EXACT_SOURCE comparisons.
+
+Do not describe the RS score as an official IBD Relative Strength Rating.
+
+#### Base and volatility contraction
+
+Preserve:
+
+- 50-day base lookback.
+- Maximum base depth of 30%.
+- 40/20/10-day range contraction.
+- Maximum final contraction range of 8%.
+- ATR14.
+- ATR percentage averaging over 5 and 20 bars.
+- ATR contraction ratio of 0.85.
+- Five-day volume dry-up average.
+- Fifty-day volume average.
+- Volume dry-up ratio of 0.70.
+- Breakout volume ratio of 1.40.
+
+Implement the complete seven-point setup score and the original VCP Ready condition.
+
+#### Dynamic pivot
+
+Preserve:
+
+- Pivot left bars: 3.
+- Pivot right bars: 3.
+- Maximum pivot age: 35 bars.
+- Near-pivot zone: 5%.
+- Optional highest-high fallback.
+- Ideal extension: 2%.
+- Maximum chase extension: 5%.
+- Preferred maximum EMA50 extension: 10%.
+
+A pivot must not be considered available before its actual confirmation candle.
+
+Store both the pivot-origin timestamp and the pivot-confirmation timestamp.
+
+#### Enhanced VCP improvements
+
+In ENHANCED_MULTI_TIMEFRAME mode:
+
+- Detect successive confirmed swing contractions.
+- Measure the depth of individual pullbacks.
+- Require meaningful progression in contraction sizes.
+- Distinguish nested-range contraction from genuine structural contraction.
+- Require a previously qualified setup before identifying a qualified VCP breakout.
+- Freeze the eligible pivot when a valid setup becomes armed.
+- Invalidate expired or structurally failed setups.
+- Prevent stale pivots from creating new opportunities.
+- Evaluate volume dry-up before the breakout and volume expansion at breakout.
+- Prevent chasing excessively extended stocks.
+
+Preserve the original VCP score as a separate diagnostic value.
+
+Expose phase classifications including:
+
+- Not Ready.
+- Trend Only.
+- Base Forming.
+- Contracting.
+- Final Contraction.
+- VCP Ready.
+- Breakout.
+- Extended.
+
+Also expose trend score, RS score, setup score, pivot, setup age, breakout volume, entry extension and setup invalidation reasons.
+
+Do not classify VCP Ready as an executed BUY.
+
+---
+
+### 5.3 LuxAlgo Support and Resistance Signals MTF
+
+Implement the original structural logic using the provided source, subject to its license requirements.
+
+Preserve:
+
+- Confirmed pivot highs.
+- Confirmed pivot lows.
+- Resistance zones.
+- Support zones.
+- Dynamic zone margins.
+- Historical zone tracking.
+- Support and resistance tests.
+- Bullish and bearish breakouts.
+- Breakout retests.
+- Zone rejection.
+- Manipulation or price-sweep zones.
+- Trading activity classification.
+- Market structure direction.
+
+Preserve default parameters:
+
+- Detection length: 15.
+- Support/resistance margin: 2.
+- Manipulation margin: 1.3.
+- ATR length: 17.
+- Volume average length: 17.
+- High-volume threshold: 1.618.
+- Low-volume threshold: 0.618.
+- Large-wick ATR multiplier: 1.618.
+- False-breakout filtering enabled.
+
+For EXACT_SOURCE, reproduce the original timeframe-scaled pivot lookback and signal-processing order.
+
+The original indicator's timeframe scaling is not equivalent to calculating pivots on actual higher-timeframe candles.
+
+For ENHANCED_MULTI_TIMEFRAME, introduce true higher-timeframe structural calculations using completed 2H, daily and weekly OHLCV series.
+
+Store separate zones for each timeframe.
+
+For each structural event, store:
+
+- Event type.
+- Price level.
+- Zone upper boundary.
+- Zone lower boundary.
+- Zone origin.
+- Detection timestamp.
+- Confirmation timestamp.
+- Timeframe.
+- Breakout status.
+- Retest status.
+- Invalidation status.
+
+Never backdate an actionable event to the historical candle on which a TradingView label is drawn.
+
+Use the actual timestamp at which the signal became knowable.
+
+Calculate the nearest valid overhead resistance and underlying support.
+
+For prospective long entries, evaluate the distance to meaningful resistance relative to initial trade risk.
+
+Do not interpret price-sweep zones as verified institutional manipulation.
+
+---
+
+### 5.4 Mansfield Relative Strength
+
+Use the original stageanalysis source code.
+
+Original formula:
+
+RS = Stock Price / Benchmark Price × 100
+
+Mansfield RS = ((RS / SMA(RS, 52)) − 1) × 100
+
+The original script is intended for weekly chart analysis.
+
+Correct the timeframe mismatch in operational mode by using:
+
+- Weekly stock closing prices.
+- Weekly benchmark closing prices.
+- A 52-week moving average of the weekly ratio.
+
+Strictly align both series by the same exchange trading-week identity.
+
+Use Nifty 500 as the default operational benchmark, while allowing Nifty 50 or another configured benchmark.
+
+Do not divide a daily or 30-minute stock price by a weekly benchmark close.
+
+Preserve the original relative strength regime classifications:
+
+- Above average with rising ratio MA.
+- Below average with rising ratio MA.
+- Above average with falling ratio MA.
+- Remaining or negative regime.
+
+Expose:
+
+- Current RS ratio.
+- RS moving average.
+- Mansfield RS value.
+- Moving-average direction.
+- Relative strength regime.
+- Benchmark.
+- Benchmark candle timestamp.
+- Stock candle timestamp.
+
+Do not interpret positive Mansfield RS as an independent BUY signal.
+
+If an optional daily version is offered, label it as an adapted configuration. A 252-session daily average is a separate research variant, not an exact replacement for the original 52-week calculation.
+
+---
+
+### 5.5 Chandelier Exit
+
+Implement the supplied everget source accurately.
+
+Default parameters:
+
+- ATR period: 22.
+- ATR multiplier: 3.
+- Use closing price for extremes: true.
+- Confirm alerts on completed candles: true.
+
+Preserve:
+
+- Long stop.
+- Short stop.
+- Previous stop values.
+- Recursive stop ratcheting.
+- Direction state.
+- Bullish direction-change event.
+- Bearish direction-change event.
+
+Use Wilder's ATR calculation.
+
+Preserve recursive state across trading sessions, application restarts and incremental scans.
+
+Do not initialize the direction to bullish again every time the scanner processes a stock.
+
+For ENHANCED_MULTI_TIMEFRAME, use the 2H configuration as the initial operational trailing-trend module, with alternative 30M and daily profiles available for validation.
+
+Maintain a separate position-specific trailing stop in the combined trade management engine.
+
+For an active long position, a protective trailing stop must not loosen unless a separately documented strategy explicitly permits it.
+
+Distinguish between:
+
+- Bullish direction state.
+- Fresh Chandelier BUY event.
+- Bearish direction state.
+- Fresh Chandelier SELL event.
+- Trailing-stop touch.
+- Confirmed closing-price reversal.
+
+Do not interpret a continuously bullish Chandelier direction as a fresh BUY on every candle.
+
+---
+
+### 5.6 VCP Minervini v2
+
+Implement the original supplied source.
+
+Default parameters:
+
+- VCP lookback: 50.
+- Pivot lookback: 20.
+- Volatility factor: 1.1.
+- Volume comparison: 5.
+- Range comparison: 5.
+- VCP countdown: 5.
+- EMA period: 50.
+- ATR length: 14.
+
+Preserve:
+
+- Historical minimum ATR calculation.
+- Volatility contraction condition.
+- EMA50 trend filter.
+- VCP countdown.
+- Pivot calculation.
+- Fresh breakout condition.
+- Persistent breakout state.
+- Original breakout exit condition.
+
+In EXACT_SOURCE, reproduce the original behaviour, including its known limitations.
+
+In ENHANCED_MULTI_TIMEFRAME:
+
+- Freeze the breakout pivot using eligible prior confirmed price data.
+- Prevent the current candle's high from incorrectly blocking a valid breakout.
+- Implement an explicit setup lifecycle.
+- Correct the countdown semantics so the configured number of subsequent eligible candles is unambiguous.
+- Clear expired setup state.
+- Require a genuine fresh crossover before initiating another breakout.
+- Invalidate failed breakouts.
+- Add an optional true range calculation that includes gaps.
+- Require confirmed candles for actionable events.
+- Treat reduced volume and candle range as possible momentum weakening, not an automatic operational sell signal.
+
+Use the daily version for extreme volatility compression analysis.
+
+Offer the 30M version only as an explicitly adapted tactical setup detector.
+
+The absence of a VCP must remain neutral.
+
+Never classify a stock as bearish merely because no VCP exists.
+
+---
+
+## 6. Permanently fix Problem 1: MarketLens and TradingView discrepancy
+
+The current application has demonstrated incorrect or misleading signal comparisons.
+
+Reference case: NSE:SUNDARMFIN.
+
+The MarketLens screenshot shows:
+
+- Latest completed candle: 17 December 2026, 15:15 IST.
+- Synced data: 16 December 2026, 15:15 IST.
+- Scan candle: 16 December 2026, 15:15 IST.
+- Displayed price: ₹4,249.
+- Five bullish indicator badges.
+- NEW BREAKOUT.
+- Opportunity score: 72.5.
+- ATR percentage: 0.41%.
+- Stale stocks: zero.
+
+The TradingView screenshot shows:
+
+- A 2H chart, not a 30M chart.
+- Chart history extending through 17 December.
+- Bearish trend.
+- No active trade.
+- Previous Strong BUY.
+- Subsequent STOP LOSS.
+- Latest plotted price around ₹4,122.30.
+
+This comparison demonstrates that MarketLens was displaying previous-session data and that the two platforms were being compared using different timeframes.
+
+It does not by itself prove a Pine-to-TypeScript translation error.
+
+Investigate and resolve each of the following problems.
+
+### 6.1 Market data freshness
+
+Determine the latest expected published candle using:
+
+- NSE market calendar.
+- Trading-session start and end.
+- Holidays.
+- Special sessions.
+- Candle timeframe.
+- Publication delay.
+- Configured provider availability.
+
+Compare it with the actual latest available candle for every stock and required benchmark.
+
+Never determine freshness solely relative to the last database scan.
+
+Store:
+
+- Latest expected candle.
+- Latest available candle.
+- Latest synchronized candle.
+- Latest evaluated candle.
+- Missing candle count.
+- Lag in minutes.
+- Lag in trading-session slots.
+- Data provider.
+- Last successful synchronization.
+- Last attempted synchronization.
+- Last failed synchronization.
+- Failure reason.
+
+Introduce these data quality states:
+
+- FRESH.
+- WAITING_FOR_PUBLICATION.
+- DELAYED.
+- STALE.
+- INCOMPLETE.
+- INSUFFICIENT_HISTORY.
+- PROVIDER_ERROR.
+- BENCHMARK_MISSING.
+- DATA_CONFLICT.
+
+A stock with stale required data must not appear as a current actionable BUY or SELL candidate.
+
+Historical opportunities may remain visible in an explicitly labeled historical snapshot.
+
+Do not clear or reset the original signal timestamp when old data is rescanned.
+
+Ensure the previous-day results cannot appear as fresh merely because the scan was executed today.
+
+Account for legitimate market closures and the configured publication grace period.
+
+---
+
+### 6.2 Synchronization and scheduler reliability
+
+Inspect the existing scheduler, synchronization jobs, SQLite locks, provider adapters and watermarks.
+
+Determine why the application displayed data from the previous session despite showing Auto-Scan Enabled.
+
+Investigate:
+
+- Hosting environment sleep.
+- Container restarts.
+- Timer execution.
+- Scheduler readiness.
+- Exchange timezone handling.
+- Incorrect candle-completion detection.
+- Failed provider requests.
+- Persistent API cooldown.
+- Expired credentials.
+- Incorrect synchronization watermarks.
+- Stale job locks.
+- Incomplete synchronization cycles.
+- Snapshot publication failures.
+- Frontend polling failures.
+
+Do not assume which mechanism failed without evidence.
+
+Preserve the current separation between data synchronization and quantitative calculations.
+
+For automatic operation:
+
+1. Identify the expected completed candle.
+2. Acquire a durable job lock.
+3. Verify Nifty 500 membership when due.
+4. Synchronize required benchmark data.
+5. Synchronize missing market candles.
+6. Validate candle freshness and completeness.
+7. Run the quantitative engine using validated local data.
+8. Publish a versioned scan snapshot.
+9. Refresh the frontend.
+10. Release the lock.
+
+Manual scanning should support:
+
+- Sync and Scan, the default current-data action.
+- Scan Cached Data, explicitly labeled as a research or historical operation.
+
+A failed synchronization must not silently publish outdated results as current.
+
+Support controlled retries and bounded concurrency.
+
+Ensure interrupted jobs can recover after restart.
+
+An internal scheduler is not guaranteed to run when the hosting environment sleeps. Clearly report scheduler heartbeat and support external authenticated cron triggers where required.
+
+---
+
+### 6.3 Canonical candle generation
+
+Preserve NSE exchange-session alignment.
+
+For a normal NSE session:
+
+- Open: 09:15 IST.
+- Close: 15:30 IST.
+- Twelve full 30-minute candles.
+- One final 15-minute partial candle.
+
+The final 15-minute session candle must never be fabricated into a full 30-minute candle.
+
+Generate or retrieve higher-timeframe candles using consistent exchange-session boundaries.
+
+For 2H calculations, verify actual TradingView session alignment and shorter closing candles before defining the canonical aggregation rules.
+
+For daily candles:
+
+- Open = first valid session open.
+- High = maximum session high.
+- Low = minimum session low.
+- Close = final session close.
+- Volume = sum of eligible session volume.
+
+Prefer validated native daily provider candles where appropriate, while checking consistency against complete intraday aggregates.
+
+For weekly candles, aggregate valid daily sessions belonging to the same exchange trading week.
+
+Do not require five sessions during a shortened holiday week.
+
+Never fill a missing OHLCV candle using invented values.
+
+Never mix daily data into intraday gaps.
+
+Store source provenance and adjustment policy.
+
+Handle stock splits, dividends and other corporate actions consistently with the selected comparison mode.
+
+For relative volume, preserve original Pine behaviour in EXACT_SOURCE. Any session-slot volume normalization or partial-candle correction must be a separately documented enhancement.
+
+---
+
+## 7. TradingView Parity Engine
+
+Build a dedicated TradingView parity testing and diagnostics system.
+
+This is a mandatory release requirement, not an optional feature.
+
+The purpose is to determine whether the TypeScript implementations reproduce the original Pine Script outputs when supplied with equivalent inputs.
+
+### 7.1 Parity test configuration
+
+Support:
+
+- Exact NSE symbol.
+- Exchange.
+- Timeframe.
+- Original indicator version.
+- Calculation mode.
+- Indicator parameters.
+- Benchmark.
+- Candle timestamp.
+- Session configuration.
+- Price adjustment policy.
+- Historical start date.
+- Historical end date.
+
+Do not compare a 30M MarketLens signal directly against a 2H TradingView signal and classify the difference as an implementation bug.
+
+Each comparison must have an explicit matching configuration.
+
+### 7.2 TradingView reference data
+
+Support importing user-provided TradingView OHLCV and indicator output CSV files where available.
+
+Create diagnostic Pine Script variants that expose intermediate numerical values as plots when necessary.
+
+Preserve applicable source licenses.
+
+Allow users to obtain reference outputs from TradingView and import them into MarketLens.
+
+Do not invent TradingView data, claim that exported data is available without verification or scrape restricted endpoints.
+
+### 7.3 Data parity
+
+Before comparing indicators, compare:
+
+- Candle timestamps.
+- Open.
+- High.
+- Low.
+- Close.
+- Volume.
+- Benchmark close.
+- Missing candles.
+- Duplicate candles.
+- Session boundaries.
+- Corporate-action adjustments.
+
+Report maximum and average differences.
+
+Distinguish a market-data mismatch from an indicator implementation mismatch.
+
+### 7.4 Numerical parity
+
+Compare intermediate values for every indicator.
+
+Daily Swing PRO:
+
+- EMA10.
+- EMA21.
+- SMA50.
+- SMA200.
+- RSI.
+- ATR.
+- ATR percentage.
+- RVOL.
+- SuperTrend.
+- Breakout and breakdown levels.
+- All entry conditions.
+- Stop loss and target.
+
+OAT Minervini:
+
+- Trend template conditions.
+- Trend score.
+- Relative strength.
+- RS score.
+- Base depth.
+- Contraction ranges.
+- ATR contraction.
+- Volume dry-up.
+- Pivot.
+- Setup score.
+- Phase.
+- Breakout event.
+
+LuxAlgo:
+
+- Confirmed pivots.
+- Zone boundaries.
+- Zone states.
+- Breakout events.
+- Tests.
+- Retests.
+- Rejection events.
+- Market structure.
+
+Mansfield RS:
+
+- Benchmark close.
+- Stock close.
+- Ratio.
+- Ratio moving average.
+- Mansfield RS.
+- Regime.
+
+Chandelier Exit:
+
+- ATR.
+- Raw long and short stops.
+- Ratcheted stops.
+- Previous stop values.
+- Direction.
+- Reversal events.
+
+VCP v2:
+
+- ATR.
+- Historical minimum ATR.
+- EMA50.
+- Contraction condition.
+- Countdown.
+- Pivot.
+- Breakout event.
+- Breakout state.
+- Exit event.
+
+Use documented floating-point tolerances.
+
+Boolean conditions, categorical states and event timestamps should match exactly in controlled identical-input tests.
+
+### 7.5 Pine mathematical compatibility
+
+Implement and test Pine-equivalent primitives for:
+
+- SMA.
+- EMA.
+- Wilder RMA.
+- True Range.
+- ATR.
+- RSI.
+- SuperTrend.
+- Highest.
+- Lowest.
+- Pivot high.
+- Pivot low.
+- Rising.
+- Falling.
+- Crossover.
+- Crossunder.
+- Historical indexing.
+- Missing values.
+- Recursive state initialization.
+
+Do not replace Pine `na` values with zero unless explicitly required by the original source.
+
+Do not round values before evaluating trading conditions.
+
+Pay particular attention to current-candle inclusion, off-by-one errors, strict comparisons and state-processing order.
+
+### 7.6 Historical warm-up
+
+Calculate minimum history requirements separately for each indicator and timeframe.
+
+Do not use one universal 750-candle threshold as proof that every indicator is sufficiently initialized.
+
+As an initial target, obtain approximately:
+
+- 1,000–2,000 intraday candles where available.
+- 500–750 daily candles.
+- At least 52 completed aligned weekly candles for Mansfield RS, preferably additional history.
+- Sufficient historical data to reconstruct recursive indicator states and trade events.
+
+Validate convergence by comparing results against longer historical windows.
+
+Do not claim full parity merely because minimum moving-average lookbacks are satisfied.
+
+If sufficient history is unavailable, display INSUFFICIENT_HISTORY or PARITY_UNVERIFIED.
+
+Never generate fabricated historical candles.
+
+### 7.7 Parity reports
+
+For every test, generate:
+
+- Indicator version.
+- Configuration.
+- Number of compared candles.
+- Numerical error statistics.
+- Matching state percentage.
+- Matching event percentage.
+- First divergent candle.
+- Divergent variable.
+- Expected value.
+- Actual value.
+- Input data quality status.
+- Suspected cause.
+- Final parity status.
+
+Possible parity statuses:
+
+- PASS.
+- FAIL.
+- DATA_MISMATCH.
+- CONFIGURATION_MISMATCH.
+- INSUFFICIENT_HISTORY.
+- REFERENCE_UNAVAILABLE.
+- UNVERIFIED.
+
+Never display a PASS result if no genuine TradingView reference data or appropriate golden fixture has been used.
+
+---
+
+## 8. Redesign signal semantics
+
+The existing application must stop treating bullish indicator states as equivalent to fresh BUY signals.
+
+Introduce a standardized indicator result structure containing:
+
+- Indicator identifier.
+- Source version.
+- Calculation mode.
+- Timeframe.
+- Trend state.
+- Momentum state where applicable.
+- Setup state.
+- Fresh event.
+- Event timestamp.
+- Confirmation timestamp.
+- Active trade state where applicable.
+- Last historical signal.
+- Last exit event.
+- Signal age.
+- Data quality.
+- Indicator-specific metrics.
+- Reasons.
+- Blocking conditions.
+
+Allow unsupported fields to be null or not applicable.
+
+Do not force every indicator to provide a BUY or SELL recommendation.
+
+Mansfield is a relative strength filter.
+
+OAT Minervini is primarily a stock qualification and setup module.
+
+LuxAlgo is a price structure module.
+
+Chandelier is primarily a trend and exit module.
+
+VCP v2 is a volatility compression and breakout module.
+
+Daily Swing PRO is the primary original entry signal module.
+
+Treat each module according to its actual function.
+
+---
+
+## 9. Combined quantitative decision engine
+
+Do not implement a simplistic majority-voting system.
+
+Do not interpret six bullish badges as six independent BUY signals.
+
+Do not require all six indicators to generate fresh bullish events simultaneously.
+
+Build a staged decision engine.
+
+### Stage A: Data eligibility
+
+Reject or quarantine stocks with:
+
+- Stale required data.
+- Missing benchmark.
+- Invalid candles.
+- Insufficient history.
+- Unresolved critical data conflicts.
+
+### Stage B: Stock qualification
+
+Use:
+
+- Daily Swing PRO daily trend.
+- OAT Minervini trend score.
+- OAT relative strength.
+- Mansfield weekly relative strength.
+
+Recognize that OAT and Mansfield contain overlapping relative-strength information.
+
+Avoid double-counting correlated evidence.
+
+### Stage C: Setup identification
+
+Recognize distinct setup categories:
+
+- VCP breakout.
+- Extreme volatility compression breakout.
+- Normal momentum breakout.
+- EMA pullback.
+- Structural breakout.
+- Confirmed breakout retest.
+
+A stock only needs a valid applicable setup, not every setup simultaneously.
+
+Volume dry-up should be evaluated during setup development.
+
+Volume expansion should be evaluated during breakout confirmation.
+
+Do not require conflicting volume conditions on the same candle.
+
+### Stage D: Structural validation
+
+Use LuxAlgo structural outputs to identify:
+
+- Nearby resistance.
+- Nearby support.
+- Breakout validity.
+- Retest status.
+- Structural failure.
+- Available upside before resistance.
+
+Avoid treating a mechanically calculated 2R target as achievable when significant resistance exists much closer.
+
+### Stage E: Tactical timing
+
+Use completed 30M or 2H Swing PRO signals, applicable breakout events and structural confirmations.
+
+Use the latest available higher-timeframe context.
+
+Do not require a newly generated daily or weekly signal every 30 minutes.
+
+Higher-timeframe context remains valid until its next eligible update or explicit operational invalidation.
+
+### Stage F: Risk validation
+
+Calculate:
+
+- Proposed entry.
+- Initial protective stop.
+- Risk per share.
+- Risk as a percentage of entry.
+- Target where applicable.
+- Available upside.
+- Realistic risk-to-reward estimate.
+- Nearby structural invalidation level.
+- Gap or extension risk.
+
+Reject invalid stops and non-positive trade risk.
+
+Any proposed minimum risk-to-reward or maximum stop-distance thresholds must be configurable and validated historically.
+
+### Stage G: Opportunity classification
+
+Provide the following classifications:
+
+- STRONG BUY CANDIDATE.
+- BUY CANDIDATE.
+- WATCHLIST.
+- SETUP FORMING.
+- BREAKOUT READY.
+- ACTIVE LONG.
+- HOLD.
+- REDUCE.
+- EXIT.
+- BEARISH WATCH.
+- NEUTRAL.
+- AVOID.
+- STALE DATA.
+- INSUFFICIENT DATA.
+
+Strong BUY must reflect a defined combination of qualified setup, entry confirmation and risk conditions, not simply the number of green indicators.
+
+For delivery-based swing trading, bearish information should primarily identify stocks to avoid or positions requiring exit evaluation.
+
+Keep hypothetical short-entry signals separate and disabled by default in the operational delivery-trading profile.
+
+Never force every stock into a bullish or bearish opportunity list.
+
+Allow a genuine NO TRADE outcome.
+
+---
+
+## 10. Opportunity scoring
+
+Replace the existing opaque directional scoring with explainable grouped scoring.
+
+Proposed initial research weights:
+
+| Component | Weight |
+|---|---|
+| Stock trend quality | 20 |
+| Benchmark-relative strength | 15 |
+| Setup and consolidation quality | 20 |
+| Structural support and resistance | 15 |
+| Momentum and entry confirmation | 15 |
+| Risk-to-reward and entry quality | 15 |
+| Total | 100 |
+
+These weights are preliminary research assumptions.
+
+Do not count Daily Swing PRO, OAT and Chandelier trend measurements as three completely independent sources of evidence.
+
+Do not count Mansfield and OAT RS twice.
+
+Do not count OAT VCP and VCP v2 as completely independent breakout confirmations.
+
+Use grouped feature contributions and explain every score.
+
+Separate:
+
+- Opportunity score.
+- Data quality.
+- Setup quality.
+- Indicator agreement.
+- Parity verification status.
+- Signal freshness.
+- Historical validation status.
+
+Do not present an arbitrary confidence score as the statistical probability of a profitable trade.
+
+Only show calibrated probabilities if independently validated using an appropriate chronological methodology.
+
+Mandatory eligibility and risk filters must override scoring.
+
+A stale stock must not become a BUY candidate merely because it has a high score.
+
+---
+
+## 11. Combined trade lifecycle management
+
+Maintain independent indicator states and combined research-position states.
+
+Implement a persistent state machine:
+
+NO POSITION → SETUP ARMED → ENTRY SIGNAL → ACTIVE POSITION → HOLD / REDUCE / EXIT → CLOSED
+
+For each research position, store:
+
+- Symbol.
+- Strategy setup.
+- Engine version.
+- Entry signal time.
+- Assumed execution time.
+- Assumed entry price.
+- Initial stop.
+- Initial risk.
+- Target.
+- Trailing stop.
+- Last evaluation time.
+- Position status.
+- Exit reason.
+- Exit time.
+- Exit price.
+- Realized R multiple.
+
+Once a stop loss or another valid exit is triggered:
+
+- Close the research position.
+- Invalidate the previous active entry.
+- Do not continue showing the historical BUY as active.
+- Require a genuinely new eligible setup before another entry.
+
+Use stop loss and structural invalidation as primary risk mechanisms.
+
+Evaluate Chandelier trailing stops, breakout failure and profit-taking rules independently through backtesting.
+
+For backtests, distinguish signal-close prices from realistically executable prices.
+
+Account for gaps, transaction costs, slippage and ambiguous intrabar stop/target ordering.
+
+Never assume every protective stop can be executed at its specified price during a gap.
+
+Do not automatically place broker orders.
+
+---
+
+## 12. Database and engine versioning
+
+Inspect existing database schemas before implementing migrations.
+
+Preserve historical V5 data and snapshots.
+
+Introduce appropriate tables or extend existing tables for:
+
+- Multi-timeframe candles.
+- Candle provenance.
+- Data validation results.
+- Indicator configurations.
+- Indicator calculation snapshots.
+- Indicator states.
+- Indicator events.
+- Parity test fixtures.
+- Parity test results.
+- Structural price zones.
+- Combined setup states.
+- Research positions.
+- Trade events.
+- Scan diagnostics.
+- Backtesting results.
+
+Use transactional migrations.
+
+Avoid destructive database changes.
+
+Create unique identities based on symbol, timeframe, candle timestamp, indicator version and configuration version.
+
+Ensure the same candle cannot generate duplicate events when rescanned.
+
+Persist recursive state and support deterministic reconstruction from historical data.
+
+If historical candles are corrected, invalidate dependent checkpoints and recompute affected calculations.
+
+Never combine V5 and V6 results under the same engine version.
+
+---
+
+## 13. Market data provider improvements
+
+Preserve all existing functional market-data providers.
+
+Do not remove working fallback integrations without a documented reason.
+
+Extend the provider interface to support the required multi-timeframe history.
+
+Use existing provider capabilities where valid.
+
+Support lower-timeframe aggregation where complete source data is available.
+
+Do not fetch the same benchmark separately for every stock.
+
+Reuse benchmark series and cached candles.
+
+Use incremental synchronization, batching, rate pacing and persistent cooldowns.
+
+Prioritize data consistency over excessive provider switching.
+
+When two providers disagree materially:
+
+- Record the discrepancy.
+- Identify their adjustment and session policies.
+- Prefer the configured authoritative feed when appropriate.
+- Quarantine unresolved data conflicts.
+
+Do not blindly average prices from different providers.
+
+Do not claim that free market-data providers can guarantee real-time, exchange-grade TradingView parity.
+
+Verify actual provider coverage, rate limits, historical depth and permitted usage.
+
+If required daily or weekly history cannot be obtained, expose the limitation rather than fabricating data.
+
+The quantitative scan engine should continue making zero external market-data requests during local indicator evaluation.
+
+---
+
+## 14. Dashboard improvements
+
+Retain the existing professional dark-theme MarketLens interface and overall navigation.
+
+Update the dashboard to reflect V6.
+
+Replace the five existing badges with six clearly labeled modules:
+
+- DSP: Daily Swing PRO.
+- OAT: OAT Minervini.
+- SR: Structural Support and Resistance.
+- MRS: Mansfield Relative Strength.
+- CE: Chandelier Exit.
+- VCP: Minervini VCP v2.
+
+Display each indicator's actual timeframe.
+
+Do not use green and red as the only explanation of an indicator's state.
+
+Examples:
+
+- DSP: Daily Bullish / 30M No Entry.
+- OAT: VCP Ready, 7/8 Trend.
+- SR: Overhead Resistance.
+- MRS: Positive Weekly RS.
+- CE: Bullish Direction.
+- VCP: Compression Active.
+
+Create separate views for:
+
+- Fresh actionable opportunities.
+- Developing setups.
+- Active research positions.
+- Exit signals.
+- Neutral stocks.
+- Stale or incomplete data.
+- Historical opportunities.
+
+Update the dashboard header to show:
+
+- Latest expected candle by timeframe.
+- Latest actual synchronized candle by timeframe.
+- Published scan timestamp.
+- Snapshot data age.
+- Fresh stock count.
+- Stale stock count.
+- Incomplete stock count.
+- Insufficient-history count.
+- Benchmark freshness.
+- Scheduler heartbeat.
+- Provider health.
+- Engine version.
+
+Clearly indicate partial scan coverage.
+
+Do not show the entire Nifty 500 universe as successfully evaluated when required data is missing.
+
+---
+
+## 15. Stock detail and Signal Diagnostics page
+
+Add a comprehensive stock-specific Signal Diagnostics page.
+
+For each selected stock, show:
+
+### Data diagnostics
+
+- All relevant candle timeframes.
+- Latest candle timestamps.
+- Expected candle timestamps.
+- Provider provenance.
+- Missing candle count.
+- Historical warm-up coverage.
+- Benchmark data quality.
+
+### Individual strategy diagnostics
+
+Display every major numerical indicator value.
+
+Display original and enhanced conditions separately.
+
+Show whether each condition passed, failed or was unavailable.
+
+For Daily Swing PRO, examples include:
+
+- Price above SMA50.
+- Price above SMA200.
+- EMA10 above EMA21.
+- Rising EMA21.
+- SuperTrend bullish.
+- RSI eligibility.
+- RVOL eligibility.
+- ATR eligibility.
+- Breakout eligibility.
+- Pullback eligibility.
+- Extension filter.
+- Fresh entry eligibility.
+- Trade state.
+
+For the other five indicators, display their corresponding source-specific conditions.
+
+### TradingView comparison
+
+Allow users to choose:
+
+- Indicator.
+- Timeframe.
+- Benchmark.
+- Parameters.
+- Source or enhanced mode.
+- Evaluation timestamp.
+
+Display:
+
+- MarketLens value.
+- TradingView reference value when imported.
+- Difference.
+- Match status.
+- First divergence.
+
+Provide a TradingView comparison checklist so users can match symbol, timeframe, settings, session and price-adjustment configuration.
+
+### Combined decision explanation
+
+Show:
+
+- Why the stock qualified.
+- Which conditions failed.
+- Why no BUY signal was generated.
+- Which conditions support a WATCHLIST status.
+- Why the stock is considered stale.
+- Why an active position was invalidated.
+- How the opportunity score was calculated.
+
+Make every trading decision explainable.
+
+---
+
+## 16. Historical backtesting and timeframe validation
+
+Implement or extend a deterministic chronological backtesting framework.
+
+The six indicators must not be considered profitable merely because their source calculations match TradingView.
+
+Evaluate the following profiles:
+
+### Profile A — Original timeframe baseline
+
+- Daily Swing PRO on daily candles.
+- OAT Minervini on daily candles.
+- Mansfield on weekly candles.
+- Daily structural analysis.
+- Daily Chandelier.
+- Daily VCP.
+
+### Profile B — Proposed multi-timeframe swing engine
+
+- Daily stock qualification.
+- Weekly Mansfield.
+- Daily VCP.
+- 2H structural analysis.
+- 2H Chandelier.
+- 30M tactical entries.
+
+### Profile C — Faster swing adaptation
+
+- Daily stock qualification.
+- Weekly Mansfield.
+- 30M structural and tactical analysis.
+- 30M Chandelier.
+- Optional 30M VCP adaptation.
+
+### Profile D — Intermediate swing adaptation
+
+- Daily stock qualification.
+- Weekly Mansfield.
+- 2H tactical entry.
+- 2H structural analysis.
+- 2H Chandelier.
+
+Compare results using equivalent realistic execution assumptions.
+
+Evaluate:
+
+- One-day forward returns.
+- Two-day forward returns.
+- Three-day forward returns.
+- Actual strategy trade returns.
+- Win rate.
+- Profit factor.
+- Expectancy.
+- Maximum drawdown.
+- Average R multiple.
+- Sharpe ratio.
+- Sortino ratio.
+- Average holding period.
+- Turnover.
+- Trade count.
+- Performance after transaction costs.
+- Benchmark-relative performance.
+
+Use chronological train, validation and untouched test periods.
+
+Use walk-forward evaluation where appropriate.
+
+Prevent overlapping forward-return labels from leaking future information across training and validation boundaries.
+
+Avoid survivorship bias by using historical index membership where available. If unavailable, disclose the limitation.
+
+Do not optimize parameters using the final test period.
+
+Do not select the best timeframe solely because it maximizes historical win rate.
+
+Perform ablation tests to determine whether each indicator adds incremental value beyond the existing modules.
+
+Pay particular attention to the overlap between OAT Minervini and VCP v2.
+
+Only promote a configuration as the preferred operational profile when adequate validation evidence exists.
+
+Otherwise retain an explicitly unvalidated research profile.
+
+---
+
+## 17. Mandatory automated tests
+
+Add comprehensive regression tests.
+
+Include at minimum:
+
+### Data tests
+
+- Missing candles.
+- Duplicate candles.
+- Incorrect timestamp alignment.
+- Incomplete higher-timeframe candles.
+- Market holidays.
+- Special sessions.
+- Final 15-minute candle.
+- Provider rate limits.
+- Missing benchmark.
+- Corporate-action handling.
+- Stale previous-day snapshots.
+
+### Indicator tests
+
+- Pine-compatible EMA.
+- SMA.
+- RMA.
+- ATR.
+- RSI.
+- SuperTrend.
+- Confirmed pivots.
+- Chandelier recursive stops.
+- VCP countdown.
+- Frozen VCP pivot.
+- OAT scores.
+- Mansfield weekly alignment.
+- LuxAlgo structural transitions.
+
+### Signal tests
+
+- Bullish trend without a fresh BUY.
+- Historical BUY followed by STOP LOSS.
+- Active bullish state without a new event.
+- Missing VCP remaining neutral.
+- Conflicting indicator states.
+- Expired setup.
+- Duplicate signal prevention.
+- Signal freshness preservation.
+- Neutral classification.
+- Insufficient history.
+
+### Automation tests
+
+- Duplicate scheduler triggers.
+- Server restart.
+- Interrupted synchronization.
+- Expired locks.
+- Provider outage.
+- Partial stock universe coverage.
+- Benchmark synchronization failure.
+- Snapshot publication failure.
+
+### Reference regression
+
+Create a regression scenario representing the SUNDARMFIN issue.
+
+The scenario must demonstrate that previous-session data cannot be labeled fresh when a newer eligible market candle is expected.
+
+A scan on cached historical data must be clearly identified as historical.
+
+A 30M signal compared with a 2H reference must be classified as CONFIGURATION_MISMATCH.
+
+A historical BUY followed by a stop loss must not remain an active BUY.
+
+Use genuine available reference candles or explicitly labeled synthetic fixtures. Never fabricate actual SUNDARMFIN historical market data.
+
+---
+
+## 18. Implementation order
+
+Complete the upgrade in the following sequence:
+
+Phase 1: Repository audit and existing behaviour documentation.
+
+Phase 2: Fix market-data synchronization, freshness detection and scheduler reliability.
+
+Phase 3: Implement canonical multi-timeframe candle storage and synchronization.
+
+Phase 4: Reconstruct all six EXACT_SOURCE indicators.
+
+Phase 5: Implement mathematical unit tests and TradingView parity diagnostics.
+
+Phase 6: Implement ENHANCED_MULTI_TIMEFRAME indicator variants.
+
+Phase 7: Implement the new combined signal and trade lifecycle engine.
+
+Phase 8: Update scoring, dashboards and stock diagnostics.
+
+Phase 9: Implement historical backtesting and timeframe comparison.
+
+Phase 10: Run regression tests and prepare production configuration.
+
+Do not introduce enhanced trading decisions before their required source calculations and data inputs have been validated.
+
+If actual TradingView reference outputs are unavailable, mark the affected parity results unverified.
+
+---
+
+## 19. Final acceptance criteria
+
+The upgrade is considered technically complete when:
+
+- All six supplied indicators are implemented.
+- Squeeze Momentum is removed from the active V6 engine.
+- Original and enhanced calculations are clearly separated.
+- Multi-timeframe candle handling is implemented correctly.
+- Required data freshness is enforced.
+- Previous-day results cannot be mislabeled as current.
+- Weekly and daily indicators use properly aligned candle series.
+- Indicator states are separated from actual signal events.
+- Historical BUY signals do not remain active after valid exits.
+- Genuine neutral and no-trade classifications are supported.
+- Opportunity scores are explainable.
+- The six indicators can be individually inspected.
+- TradingView parity testing is available.
+- Automated synchronization and scanning continue functioning.
+- Database migrations preserve existing data.
+- The application builds successfully.
+- TypeScript checks pass.
+- Automated tests pass.
+- Known limitations are documented.
+
+Operational validation is a separate requirement.
+
+Do not label the strategy profitable, TradingView-verified or production-validated unless the corresponding evidence exists.
+
+Do not use mock trading results or hardcoded successful test outcomes.
+
+---
+
+## 20. Final deliverables
+
+After implementation, provide:
+
+1. Repository audit summary.
+2. Root causes actually identified for Problem 1.
+3. Complete list of modified files.
+4. Updated architecture documentation.
+5. Indicator implementation and configuration matrix.
+6. Exact-source versus enhanced-mode differences.
+7. Database migration summary.
+8. TradingView parity report.
+9. Automated test report.
+10. Backtesting results where sufficient data exists.
+11. Remaining unverified functionality.
+12. Provider and historical data limitations.
+13. Updated environment configuration.
+14. Updated production deployment guide.
+
+Execute the required build, lint and test commands.
+
+Fix actual failures before reporting success.
+
+Clearly distinguish implemented functionality, verified functionality and proposed but unvalidated research functionality.
+
+Keep the application deterministic.
+
+Do not use Gemini or any other LLM to invent stock prices, indicator values, BUY signals, SELL signals or backtesting results.
+
+The final objective is a reliable, transparent and reproducible multi-timeframe quantitative research platform, not a system that simply produces more bullish or bearish signals.

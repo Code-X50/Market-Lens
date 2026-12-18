@@ -1,0 +1,1615 @@
+# MARKETLENS V5 — FINAL OPTIMIZATION, AUTOMATION AND PRODUCTION READINESS
+
+## 1. Project objective
+
+Act as a senior full-stack software engineer, quantitative developer, financial data engineer, database specialist and production deployment engineer.
+
+The current MarketLens V4 application is substantially complete, and the user is satisfied with its existing features, interface, indicator calculations and ranking system.
+
+Perform a final comprehensive technical audit, bug-fixing pass, performance optimization and production-readiness upgrade.
+
+The primary new requirement is:
+
+**Automatically synchronize the complete Nifty 500 stock universe, evaluate all five indicators and refresh the bullish and bearish stock rankings after every completed 30-minute NSE trading candle.**
+
+The application will be deployed to a platform capable of running continuously, including when the user's browser is closed.
+
+Do not rebuild the application from scratch.
+
+Do not introduce unrelated features.
+
+Focus on correctness, reliability, automation, performance, API efficiency, security and deployment readiness.
+
+## 2. Preserve all existing functionality
+
+Do not change or remove the existing:
+
+- MarketLens dashboard design.
+- 30-minute calculation timeframe.
+- 1–3 trading-day research horizon.
+- Bullish and bearish ranking columns.
+- Existing directional scoring methodology.
+- Opportunity Quality Score.
+- NEW, ACTIVE and EXTENDED opportunity classifications.
+- Strategy coverage and data confidence calculations.
+- Research entry, stop-loss and target levels.
+- Market Scanner.
+- Watchlist.
+- Data & APIs page.
+- Settings page.
+- Stock detail charts.
+- Existing authentication.
+- Existing configured API credentials.
+- Historical market data.
+- Indicator attribution and licence notices.
+
+Preserve all five original Pine Script indicator implementations:
+
+1. Swing Trader PRO — 30M Adaptation.
+2. Mansfield Relative Strength vs Benchmark.
+3. Squeeze Momentum Indicator by LazyBear.
+4. Chandelier Exit by everget.
+5. VCP-Minervini v2.
+
+Do not arbitrarily change indicator parameters, mathematical formulas, strategy weights or scoring thresholds.
+
+Only modify existing calculations if an actual implementation bug can be demonstrated.
+
+Do not introduce:
+
+- Additional trading indicators.
+- Machine learning.
+- Generative AI-based trading recommendations.
+- Automated trading.
+- Broker integrations.
+- Backtesting UI.
+- Portfolio management.
+- News or sentiment analysis.
+- Paid market-data subscriptions.
+
+Additional free data providers may be introduced only to improve the existing market-data pipeline.
+
+## 3. Mandatory comprehensive codebase audit
+
+Before implementing modifications, inspect the complete current codebase.
+
+Review:
+
+```text
+server.ts
+server/config/
+server/database/
+server/providers/
+server/jobs/
+server/routes/
+server/universe/
+server/quant/
+src/
+tests/
+scripts/
+package.json
+bun.lock
+tsconfig.json
+vite.config.ts
+.env.example
+.gitignore
+README.md
+THIRD_PARTY_NOTICES
+```
+
+Inspect the actual runtime database and current application logs.
+
+Trace the complete execution flow:
+
+```text
+Scheduler
+    ↓
+Universe selection
+    ↓
+Market-data provider
+    ↓
+Candle normalization
+    ↓
+Data validation
+    ↓
+Persistent database
+    ↓
+Five-indicator engine
+    ↓
+Directional scores
+    ↓
+Opportunity Quality Score
+    ↓
+Ranking persistence
+    ↓
+Frontend refresh
+```
+
+Identify:
+
+- Logical errors.
+- Unhandled exceptions.
+- Incorrect asynchronous behavior.
+- Race conditions.
+- Memory leaks.
+- Duplicate requests.
+- Incorrect timestamps.
+- Database inconsistencies.
+- Incorrect API quota tracking.
+- Unnecessary calculations.
+- Stale market data.
+- Scheduler failures.
+- Incorrect opportunity classifications.
+- Security vulnerabilities.
+- Production deployment issues.
+
+Do not assume a feature works merely because its UI, database table or corresponding function exists.
+
+Measure actual baseline behavior before optimizing wherever possible.
+
+## 4. Default automatic universe: Nifty 500
+
+Set the default automatic synchronization and scanning universe to:
+
+```typescript
+const AUTO_SCAN_UNIVERSE = "NIFTY_500";
+```
+
+The existing manual universe selection must remain available.
+
+The automatic scheduler must operate independently of the universe currently selected in the browser.
+
+For example, if the user is viewing Nifty 50 or a custom watchlist, the backend must still synchronize and evaluate Nifty 500 automatically.
+
+Do not change the Mansfield RS benchmark from Nifty 50.
+
+Distinguish clearly:
+
+```text
+Scanning universe: Nifty 500
+
+Relative strength benchmark: Nifty 50
+```
+
+## 5. Automatically maintain official Nifty 500 constituents
+
+Inspect the existing:
+
+```typescript
+syncStaticIndexMemberships()
+```
+
+Do not rely exclusively on static hardcoded lists.
+
+Use permitted authoritative Nifty 500 constituent information.
+
+Official source:
+
+https://www.niftyindices.com/indices/equity/broad-based-indices/NIFTY-500
+
+Alternative official reference:
+
+https://www.nseindia.in/static/products-services/indices-nifty500-index
+
+Implement:
+
+- Initial constituent synchronization.
+- Daily lightweight constituent freshness check where permitted.
+- Cached verified constituent membership.
+- Constituent addition and removal detection.
+- Symbol-change handling.
+- ISIN-based identity where available.
+- Duplicate prevention.
+- Historical initialization for newly added constituents.
+
+Do not request the complete constituent list every 30 minutes.
+
+Reuse the latest verified list unless an update is required.
+
+If the official constituent source is temporarily unavailable:
+
+- Retain the last verified constituent list.
+- Display its verification date.
+- Do not replace it with an arbitrary list of stocks.
+- Retry according to a bounded schedule.
+
+Account for official temporary membership changes caused by corporate actions.
+
+Do not arbitrarily truncate official constituent lists to force exactly 500 entries.
+
+## 6. Strengthen the existing 30-minute scheduler
+
+The current server already imports and starts:
+
+```typescript
+start30mScheduler();
+```
+
+Inspect and improve this scheduler rather than creating multiple competing timers.
+
+Create centralized automatic scan configuration.
+
+Suggested settings:
+
+```typescript
+const AUTOMATION_CONFIG = {
+  enabled: true,
+  universe: "NIFTY_500",
+  timeframe: "30m",
+  timezone: "Asia/Kolkata",
+  marketOpen: "09:15",
+  marketClose: "15:30",
+  publicationDelaySeconds: 120,
+  includeClosingPartialCandle: true,
+  syncBeforeScan: true,
+  confirmedCandlesOnly: true,
+  preventOverlappingJobs: true,
+  recoverMissedIntervals: true,
+};
+```
+
+Make the publication delay configurable and provider-specific.
+
+The scheduler must use the actual NSE trading calendar.
+
+Handle:
+
+- Regular trading sessions.
+- Weekends.
+- Exchange holidays.
+- Special trading sessions.
+- Muhurat trading.
+- Unexpected market closures.
+- Modified exchange trading hours.
+
+Do not assume every Monday through Friday is a valid trading session.
+
+## 7. Exact automatic synchronization schedule
+
+During regular NSE trading sessions, evaluate the following completed candle boundaries:
+
+```text
+09:45 IST
+10:15 IST
+10:45 IST
+11:15 IST
+11:45 IST
+12:15 IST
+12:45 IST
+13:15 IST
+13:45 IST
+14:15 IST
+14:45 IST
+15:15 IST
+15:30 IST
+```
+
+The final interval is the existing shortened 15-minute session-ending candle.
+
+Preserve:
+
+```text
+Candle start: 15:15 IST
+Candle end:   15:30 IST
+Duration:     15 minutes
+```
+
+Do not fabricate a full 30-minute candle.
+
+Start synchronization only after the relevant candle has completed and the provider's publication delay has elapsed.
+
+For example:
+
+```text
+09:45 — Candle completes
+
+09:47 — Initial synchronization attempt
+
+If provider data is unavailable:
+    Schedule bounded retry.
+
+Once valid data is available:
+    Synchronize and evaluate.
+```
+
+Do not mark a candle as confirmed merely because its scheduled closing time has passed.
+
+The actual provider response must contain the required completed interval.
+
+Do not generate confirmed signals using partially formed candles.
+
+## 8. Startup behavior
+
+When the application starts:
+
+1. Initialize the persistent database.
+2. Run required non-destructive migrations.
+3. Restore provider telemetry.
+4. Restore provider cooldowns and quota information.
+5. Load the latest verified Nifty 500 universe.
+6. Check historical initialization coverage.
+7. Load the latest valid ranking snapshot.
+8. Recover interrupted jobs.
+9. Determine the latest completed trading interval.
+10. Synchronize missing candles when permitted.
+11. Evaluate the latest valid common interval.
+12. Start the automatic scheduler.
+
+Do not repeatedly download historical data whenever the application restarts.
+
+Do not block the entire web server while a large historical import is running.
+
+Expose the application's startup readiness state.
+
+If initial historical synchronization is incomplete, continue serving the existing dashboard while clearly displaying the incomplete coverage.
+
+## 9. Automatic synchronization and scan orchestration
+
+Preserve the separation between:
+
+```text
+POST /api/sync/run
+
+POST /api/scans/run
+```
+
+The first operation performs external market-data synchronization.
+
+The second operation evaluates stored candles without external market-data requests.
+
+Create or improve a shared orchestration service used by:
+
+- Automatic scheduler.
+- Manual Sync Market Data action.
+- Manual Run Stock Scan action.
+- Protected external scheduler endpoint.
+- Recovery of interrupted jobs.
+
+For each automatic interval:
+
+```text
+1. Resolve the latest completed candle.
+
+2. Acquire a durable job lock.
+
+3. Load the verified Nifty 500 universe.
+
+4. Identify stocks missing the required candle.
+
+5. Synchronize only genuinely missing data.
+
+6. Synchronize Nifty 50 benchmark once.
+
+7. Validate and persist candles.
+
+8. Evaluate available stocks using local data.
+
+9. Calculate existing scores and classifications.
+
+10. Persist a versioned ranking snapshot.
+
+11. Publish the scan result.
+
+12. Release the job lock.
+```
+
+All five indicators must reuse the same stored OHLCV history.
+
+The quantitative scan stage must consume zero external market-data API calls.
+
+## 10. Prevent overlapping and duplicate jobs
+
+Use persistent job identifiers.
+
+Example:
+
+```text
+NIFTY_500:30m:SESSION_DATE:CANDLE_START:CONFIG_VERSION
+```
+
+Implement:
+
+- Idempotent synchronization.
+- Idempotent evaluation.
+- Persistent job state.
+- Unique job identifiers.
+- Durable locking.
+- Lock expiration or lease renewal.
+- Recovery of abandoned locks.
+- Atomic publication of ranking snapshots.
+
+If a 10:15 synchronization job is still running when the next scheduled interval becomes available, do not launch multiple uncontrolled jobs.
+
+Record the missed interval and merge or queue the remaining work appropriately.
+
+If a user clicks Run Stock Scan during an automatic scan, reuse the appropriate existing job or queue the request.
+
+Do not start redundant full-market synchronization.
+
+A single failed stock must not terminate the entire scan.
+
+## 11. API request optimization
+
+The application must minimize requests while maintaining data accuracy.
+
+Follow these principles:
+
+### A. Historical initialization only when necessary
+
+If adequate historical candles already exist:
+
+```text
+Do not fetch full historical series.
+
+Fetch only missing intervals.
+```
+
+Retain the current warm-up requirements and history configuration.
+
+Do not silently reduce historical depth to improve speed.
+
+### B. Shared benchmark data
+
+Fetch Nifty 50 benchmark data once per required interval.
+
+Share it across all stock evaluations.
+
+Never fetch Nifty 50 separately for 500 stocks.
+
+### C. Provider-specific request budgets
+
+Before starting synchronization, estimate:
+
+```text
+Stocks requiring updates
+Available batch sizes
+Available request quota
+Remaining time until next interval
+Provider publication delay
+Expected pagination
+```
+
+Select only feasible synchronization tasks.
+
+Do not exhaust every provider's quota unnecessarily.
+
+### D. Request deduplication
+
+Use a request identity such as:
+
+```text
+provider
+instrument
+timeframe
+startTimestamp
+endTimestamp
+adjustmentMode
+```
+
+Identical concurrent requests must share the same in-flight operation.
+
+### E. Persistent caching
+
+Reuse stored valid candles across:
+
+- Automatic scans.
+- Manual scans.
+- Watchlists.
+- Stock detail pages.
+- Chart rendering.
+- Ranking recalculations.
+
+Opening a stock detail page must not automatically trigger external data requests when the relevant data already exists.
+
+### F. Selective validation
+
+Do not fetch every candle from multiple providers.
+
+Use:
+
+- Local OHLCV validation.
+- Timestamp validation.
+- Corporate-action checks.
+- Suspicious-record detection.
+- Selective secondary-provider validation.
+
+Fallback providers should primarily fill missing or invalid records.
+
+## 12. Centralized market-data provider manager
+
+Audit and strengthen the existing provider manager.
+
+Each provider must declare its verified capabilities.
+
+```typescript
+interface ProviderCapabilities {
+  supportsNSE: boolean;
+  supportsIntradayOHLCV: boolean;
+  supports30m: boolean;
+  supports15m: boolean;
+  supports1m: boolean;
+  supportsBenchmark: boolean;
+  supportsBatchRequests: boolean;
+  supportsCorporateActions: boolean;
+  maxSymbolsPerRequest: number | null;
+  requestsPerSecond: number | null;
+  requestsPerMinute: number | null;
+  requestsPerDay: number | null;
+  requestsPerMonth: number | null;
+  historicalLookbackDays: number | null;
+  publicationDelayMinutes: number | null;
+}
+```
+
+Unknown capabilities must remain unknown rather than being assigned guessed values.
+
+Keep capabilities separate from verified connection status.
+
+A provider can have a valid API key while not supporting the required timeframe.
+
+## 13. Optimize existing Yahoo Finance integration
+
+Retain Yahoo Finance as an optional primary candidate for permitted personal research.
+
+Audit:
+
+- Actual NSE symbol coverage.
+- 30-minute data availability.
+- Historical lookback window.
+- Benchmark availability.
+- Candle timestamp semantics.
+- Request efficiency.
+- Response parsing.
+- Concurrency.
+- Rate-limit handling.
+- Correction of previously stored candles.
+
+Use native 30-minute candles only if their boundaries match the canonical NSE session.
+
+If aggregation is required, use complete supported smaller-interval OHLCV.
+
+Do not simply relabel incompatible candles.
+
+Do not assume that multi-symbol downloads represent one upstream network request.
+
+Track actual network usage where measurable.
+
+Use Yahoo Finance only in accordance with applicable data-access and storage permissions.
+
+Do not represent its unofficial interface as an unlimited or guaranteed market-data service.
+
+## 14. Optimize DataCedar integration
+
+Retain and audit the existing DataCedar adapter.
+
+Official documentation:
+
+https://datacedar.com/docs
+
+Pricing:
+
+https://datacedar.com/pricing
+
+Verify current free-tier entitlements.
+
+The documented Explorer tier provides limited minute history, batch support and rate-limited API access.
+
+Use supported 15-minute or one-minute OHLCV to construct canonical 30-minute candles where necessary.
+
+Investigate actual publication delay.
+
+Do not treat DataCedar as a guaranteed live intraday provider if it only publishes historical data after market sessions.
+
+Use it where appropriate for:
+
+- Missing candle recovery.
+- Recent historical synchronization.
+- End-of-session reconciliation.
+- Targeted data validation.
+
+Validate all required response fields before processing.
+
+Ensure malformed responses or missing optional fields cannot produce uncaught `.trim()` errors or similar exceptions.
+
+Do not confuse per-second request limits with daily quotas.
+
+## 15. Evaluate and integrate additional free APIs
+
+Investigate additional non-broker data providers that can genuinely improve NSE 30-minute scanning.
+
+Do not require a Demat account.
+
+Do not activate paid subscriptions.
+
+### Candidate A: IndianAPI
+
+Website:
+
+https://indianapi.in/indian-stock-market
+
+Documentation:
+
+https://indianapi.in/documentation/indian-stock-market
+
+Developer documentation:
+
+https://dev.indianapi.in/
+
+Potential new environment variable:
+
+```env
+INDIANAPI_API_KEY=
+```
+
+Verify whether the actual free plan provides:
+
+- NSE equity data.
+- Complete intraday OHLCV.
+- Reliable timestamps.
+- Appropriate historical coverage.
+- Batch endpoints.
+- Acceptable data freshness.
+- Permitted caching and storage.
+
+Integrate it as an intraday provider only if all necessary capabilities are verified.
+
+A current price, daily high/low or five-minute price-only series does not qualify as complete OHLCV.
+
+If the free plan is unsuitable, document the rejection rather than adding a nonfunctional adapter.
+
+### Candidate B: Additional public intraday datasets
+
+Retain the existing Hugging Face Parquet ingestion system.
+
+Evaluate additional permitted historical NSE minute datasets only where they improve:
+
+- Historical initialization.
+- Missing historical coverage.
+- Benchmark initialization.
+
+Do not treat historical datasets as live market-data feeds.
+
+Verify provenance, adjustment methodology, timestamps and exchange data usage permissions.
+
+### Candidate C: DalalOS
+
+Website:
+
+https://dalalos.in/data-api
+
+Evaluate its free access only for useful existing daily-reference or instrument-metadata functionality.
+
+Do not route 30-minute OHLCV requests to a daily-only provider.
+
+If the provider offers no meaningful advantage over existing integrations, omit it.
+
+### Candidate D: Official exchange reference data
+
+Use permitted official NSE and NSE Indices resources for:
+
+- Index constituents.
+- Market holidays.
+- Instrument identity.
+- Corporate actions.
+- Daily reference information.
+
+Do not scrape restricted websites or bypass access controls.
+
+Do not construct accurate-looking hourly candles from sampled market quotes.
+
+### General integration requirements
+
+Every additional provider must pass:
+
+1. Documentation review.
+2. Free-plan entitlement verification.
+3. Authentication verification.
+4. Real response validation.
+5. Symbol mapping tests.
+6. Timeframe verification.
+7. Timestamp alignment tests.
+8. Rate-limit tests.
+9. Data usage and storage review.
+
+Add new API keys to server-side secrets only.
+
+Do not expose credentials in frontend code.
+
+## 16. Intelligent fallback and circuit breakers
+
+Implement capability-based provider routing.
+
+Suggested routing:
+
+```text
+Existing valid stored candle
+            ↓
+Verified fresh intraday provider
+            ↓
+Compatible intraday fallback
+            ↓
+Deferred missing-data recovery
+            ↓
+Historical provider reconciliation
+```
+
+Daily-only providers must never substitute daily data for intraday candles.
+
+Differentiate errors:
+
+```text
+AUTHENTICATION_FAILED
+RATE_LIMITED
+DAILY_QUOTA_EXHAUSTED
+MONTHLY_QUOTA_EXHAUSTED
+UNSUPPORTED_SYMBOL
+UNSUPPORTED_TIMEFRAME
+PROVIDER_DATA_DELAYED
+NETWORK_TIMEOUT
+INVALID_RESPONSE
+MISSING_CANDLE
+```
+
+For HTTP 429:
+
+- Respect Retry-After.
+- Apply provider cooldown.
+- Persist cooldown across restarts.
+- Avoid repeated requests during cooldown.
+- Route only to compatible alternatives.
+- Preserve existing valid results.
+
+For HTTP 401 or 403:
+
+- Avoid uncontrolled authentication retries.
+- Disable the affected integration until the issue is resolved.
+- Display a meaningful error.
+
+Use bounded exponential backoff and jitter.
+
+Never rotate credentials, accounts, IP addresses or use other techniques to circumvent provider restrictions.
+
+## 17. Handle partial Nifty 500 coverage accurately
+
+The automatic scanner must attempt to evaluate every Nifty 500 constituent.
+
+However, free APIs may not provide all 500 current candles within the same 30-minute interval.
+
+Do not falsely claim full-market coverage.
+
+Track:
+
+```text
+Total constituents
+
+Stocks with sufficient historical data
+
+Stocks with the latest completed candle
+
+Stocks successfully evaluated
+
+Stocks with partial indicator coverage
+
+Stocks with stale data
+
+Stocks awaiting synchronization
+
+Stocks with invalid or missing data
+```
+
+Example:
+
+```text
+Nifty 500 synchronization
+
+Expected instruments: 500
+Current candles available: 472
+Successfully evaluated: 468
+Missing or stale: 28
+Evaluation failures: 4
+```
+
+Publish valid available results without waiting indefinitely for every stock.
+
+Preserve the current partial-indicator normalization and confidence methodology.
+
+Do not mix previous-interval and current-interval prices into the same ranking without explicit separation.
+
+Distinguish:
+
+- Missing one indicator.
+- Insufficient historical warm-up.
+- Missing latest candle.
+- Missing benchmark.
+- Stale market data.
+- Invalid source data.
+
+Do not silently convert missing values into zero.
+
+## 18. Preserve and verify ranking logic
+
+The current application already includes:
+
+- Bullish score.
+- Bearish score.
+- Net directional classification.
+- Opportunity Quality Score.
+- Strategy coverage.
+- Missing strategies.
+- Data confidence.
+- NEW, ACTIVE and EXTENDED labels.
+
+Preserve the existing implemented behavior unless a bug is demonstrated.
+
+Verify that:
+
+- Directional calculations use valid applicable indicator weights.
+- VCP remains bullish-only.
+- Absence of VCP is not interpreted as bearish evidence.
+- Missing indicators do not inflate confidence misleadingly.
+- Partial coverage is clearly disclosed.
+- An old signal is not repeatedly classified as NEW.
+- ACTIVE signals remain tied to the appropriate underlying conditions.
+- EXTENDED classifications follow the existing intended logic.
+- Ranking ties are deterministic.
+- Bullish and bearish classifications are mutually consistent.
+- No mandatory high-score or alignment restrictions are reintroduced.
+
+Preserve the current Opportunity Quality Score weights:
+
+```text
+Confluence:      60%
+Freshness:       15%
+Liquidity:       10%
+Setup quality:   10%
+Data confidence:  5%
+```
+
+Do not describe these scores as probabilities of profitable trades.
+
+Audit whether each component is normalized consistently and whether missing data can accidentally produce an artificially high ranking.
+
+## 19. Indicator calculation optimization
+
+Do not change the mathematical strategy.
+
+Optimize the implementation only.
+
+For every stock:
+
+- Load historical OHLCV once.
+- Reuse identical mathematical primitives.
+- Cache shared rolling calculations.
+- Reuse benchmark series.
+- Avoid duplicate indicator evaluation.
+
+Potential shared primitives:
+
+```text
+EMA
+SMA
+ATR
+RSI
+True Range
+Relative Volume
+Rolling Highest
+Rolling Lowest
+Standard Deviation
+```
+
+Do not share calculations whose parameters or initialization semantics differ.
+
+For persistent indicators, preserve state across trading sessions.
+
+Investigate incremental updates for:
+
+- EMA.
+- Wilder smoothing.
+- ATR.
+- RSI.
+- Chandelier trailing stops.
+- Chandelier direction.
+- VCP countdown.
+- VCP pivot.
+- VCP breakout state.
+- Swing Trader PRO active trade state.
+
+Implement incremental calculations only after proving equivalence with a full historical replay.
+
+Otherwise, retain full local replay.
+
+Invalidate affected cached calculations when:
+
+- Historical candles are corrected.
+- A corporate action changes adjusted history.
+- Indicator parameters change.
+- Benchmark history changes.
+- Missing historical gaps are repaired.
+- Calculation engine version changes.
+
+## 20. Database performance optimization
+
+Audit the existing database schema and query plans.
+
+Use appropriate indexes for:
+
+```text
+Instrument + timeframe + candle timestamp
+
+Benchmark + timeframe + candle timestamp
+
+Universe + instrument
+
+Ranking snapshot + direction + score
+
+Job identifier + status
+```
+
+Do not add redundant indexes blindly.
+
+Optimize:
+
+- Bulk historical candle retrieval.
+- Latest candle retrieval.
+- Stock evaluation.
+- Ranking retrieval.
+- Dashboard coverage queries.
+- Watchlist queries.
+
+Avoid N+1 queries.
+
+Use:
+
+- Prepared statements.
+- Batch reads.
+- Transaction-based bulk upserts.
+- Idempotent writes.
+- Bounded processing batches.
+- Efficient pagination.
+
+Do not store the same OHLCV data separately for each indicator.
+
+Avoid writing unchanged evaluation records repeatedly.
+
+Keep configurable history retention policies where appropriate.
+
+Do not delete existing historical records without user approval.
+
+## 21. Production database persistence
+
+The application currently uses SQLite WAL.
+
+Retain SQLite if the deployment environment supports:
+
+- A durable local filesystem.
+- Compatible filesystem locking.
+- Persistent disk storage.
+- Single-host database access.
+
+Do not assume any mounted cloud filesystem is compatible with SQLite WAL.
+
+Do not place the WAL database on unsupported NFS or object-storage-backed filesystems.
+
+If deploying to an environment with ephemeral filesystem storage or multiple backend instances, provide a supported persistent database configuration, such as PostgreSQL or Supabase.
+
+Do not automatically provision paid infrastructure.
+
+Support clearly documented deployment configurations.
+
+Example SQLite configuration:
+
+```env
+SQLITE_PATH=/app/data/marketlens.db
+```
+
+Use the actual mounted persistent path supported by the deployment platform.
+
+Verify:
+
+- Database persistence across restarts.
+- Safe concurrent access.
+- Database integrity.
+- WAL checkpoint behavior.
+- Disk usage.
+- Backup and restore capability.
+- Recovery from interrupted writes.
+
+Use SQLite's supported backup mechanisms rather than blindly copying an actively changing database file.
+
+Preserve all historical data during any migration.
+
+## 22. Automatic frontend refresh
+
+The dashboard must update automatically after each completed synchronization and scan.
+
+Do not require the user to reload the webpage manually.
+
+Use the existing TanStack Query infrastructure or another lightweight mechanism already compatible with the application.
+
+Implement efficient refresh behavior:
+
+- Poll internal job status while an active job exists.
+- Detect a newly published ranking snapshot.
+- Invalidate only affected frontend queries.
+- Refresh bullish and bearish rankings.
+- Refresh market coverage statistics.
+- Refresh provider health information.
+- Preserve currently selected filters.
+- Preserve the user's current stock detail view.
+
+Avoid continuous aggressive frontend polling.
+
+Use slower idle polling or an existing event mechanism when no job is active.
+
+Do not call external market APIs as a side effect of browser refreshes.
+
+Multiple browser tabs must not cause duplicate market synchronization.
+
+## 23. Improve existing automation visibility
+
+Within the existing dashboard or Data & APIs interface, display:
+
+```text
+Automatic Scanner: Enabled
+
+Universe: Nifty 500
+
+Timeframe: 30 Minutes
+
+Market Status: Open / Closed / Holiday
+
+Last Successful Synchronization
+
+Last Completed Stock Scan
+
+Latest Completed Candle
+
+Latest Published Ranking Snapshot
+
+Next Scheduled Synchronization
+
+Current Job Status
+
+Current Market Coverage
+```
+
+Add a lightweight automation enable/disable setting if one does not already exist.
+
+Do not create an entirely new dashboard page.
+
+Keep the existing design.
+
+If automatic scanning is disabled, manual functionality must continue working.
+
+If the market is closed, show the latest available valid ranking snapshot and the next scheduled trading session.
+
+## 24. Reliable 24×7 deployment support
+
+Support two scheduling modes.
+
+### Mode A: Persistent server scheduler
+
+For an always-running backend:
+
+```env
+SCHEDULER_MODE=internal
+AUTO_SCAN_ENABLED=true
+AUTO_SCAN_UNIVERSE=NIFTY_500
+AUTO_SCAN_INTERVAL_MINUTES=30
+```
+
+The backend scheduler runs independently of the browser.
+
+Restore scheduler state after application restart.
+
+Use persisted job locks to prevent duplicate work.
+
+### Mode B: External scheduler
+
+For hosting environments that suspend instances or do not reliably support internal background execution:
+
+```env
+SCHEDULER_MODE=external
+CRON_SECRET=
+```
+
+Use the existing protected endpoint or improve it:
+
+```http
+POST /api/jobs/30m-scan
+
+Authorization: Bearer CRON_SECRET
+```
+
+The endpoint must:
+
+- Authenticate the request.
+- Resolve the correct NSE trading interval.
+- Ignore nonexistent or already completed intervals.
+- Acquire the shared job lock.
+- Start or resume the required synchronization.
+- Execute local stock evaluation.
+- Persist the result.
+- Return accurate job status.
+
+If the platform terminates work after an HTTP response, do not return early and assume an in-process background task will continue.
+
+Use a deployment-compatible durable execution mechanism or keep the scheduled request active within supported limits.
+
+Prevent the internal and external scheduler from executing duplicate jobs.
+
+Do not rely on browser timers or uptime-monitor requests as the sole automation mechanism.
+
+Do not promise that an arbitrary free hosting plan supports reliable continuous execution.
+
+## 25. Fix asynchronous backend errors
+
+The current application uses Express 4.
+
+Inspect every asynchronous route handler.
+
+Ensure all rejected promises are forwarded correctly to the error middleware.
+
+For example, implement a typed async route wrapper where appropriate:
+
+```typescript
+const asyncHandler =
+  (handler) =>
+  (req, res, next) =>
+    Promise.resolve(handler(req, res, next))
+      .catch(next);
+```
+
+Alternatively, consider a tested compatible migration to Express 5 if appropriate.
+
+Do not migrate major dependencies unnecessarily.
+
+Verify that:
+
+- Failed provider requests return meaningful responses.
+- Failed synchronization jobs reach a terminal or retryable state.
+- Job locks are released correctly.
+- Database transactions roll back appropriately.
+- Unexpected failures are logged.
+- Existing market data remains preserved.
+
+Do not rely solely on the global `unhandledRejection` handler.
+
+Treat unexpected unhandled errors as operational defects requiring investigation.
+
+When response headers have already been sent, delegate error handling correctly.
+
+Ensure global error middleware does not expose credentials or sensitive internal details.
+
+## 26. Graceful shutdown and recovery
+
+The current application includes:
+
+```typescript
+stop30mScheduler();
+closeDb();
+```
+
+Strengthen shutdown behavior.
+
+When SIGTERM or SIGINT is received:
+
+1. Stop accepting new scheduled jobs.
+2. Stop launching external requests.
+3. Allow current operations to reach a safe checkpoint within the platform shutdown deadline.
+4. Persist active job progress.
+5. Mark interrupted work for recovery.
+6. Close database connections safely.
+7. Terminate the process.
+
+Do not close the database while background jobs are still attempting to write to it.
+
+Verify that restarting the application resumes incomplete synchronization without downloading all history again.
+
+## 27. Production runtime and dependency audit
+
+Inspect the current production command:
+
+```json
+"start": "node server.ts"
+```
+
+Verify that the deployment Node.js version supports the application's TypeScript syntax, module imports and SQLite implementation.
+
+Pin a compatible runtime version.
+
+If native TypeScript execution is unsuitable, use a properly compiled backend or a supported production TypeScript runtime.
+
+Test:
+
+```bash
+npm run lint
+npm run test
+npm run build
+npm run start
+```
+
+Ensure:
+
+- Development startup works.
+- Production startup works.
+- All necessary runtime dependencies are included.
+- The correct production environment is selected.
+- Static frontend files are served correctly.
+- Unknown API endpoints return JSON errors.
+- Browser routing works.
+- No required backend files are omitted from the build.
+
+Check dependency vulnerabilities and unused packages.
+
+Apply compatible security fixes where justified.
+
+Do not perform uncontrolled major version upgrades.
+
+Keep the package manifest and lockfile synchronized.
+
+## 28. Production security audit
+
+Preserve existing authentication.
+
+Audit:
+
+- Researcher passcode handling.
+- Session expiration.
+- Secure cookie configuration.
+- Session signing.
+- Administrator endpoints.
+- API-key storage.
+- Cron endpoint authentication.
+- Request validation.
+- Request-size limits.
+- Rate limiting.
+- File imports.
+- Database file access.
+- Proxy configuration.
+- Error-message sanitization.
+
+Ensure all administrative mutation endpoints require appropriate authorization.
+
+Examples:
+
+```text
+Run Stock Scan
+Sync Market Data
+Change Settings
+Import Historical Data
+Enable or Disable Automation
+Configure Providers
+```
+
+Protect the scheduler endpoint using the existing `CRON_SECRET`.
+
+If the secret is missing, do not expose the scheduler endpoint publicly without authentication.
+
+Validate the actual reverse-proxy configuration before trusting forwarded headers.
+
+Prevent credentials from being exposed through:
+
+- Client-side JavaScript.
+- API responses.
+- Logs.
+- Build artifacts.
+- Public repositories.
+- Environment configuration files.
+
+Retain existing `.gitignore` protections for databases, WAL files and secrets.
+
+Preserve original source attribution and applicable licence obligations.
+
+## 29. Additional environment variables
+
+Update `.env.example` with supported configuration options where needed.
+
+Suggested configuration:
+
+```env
+NODE_ENV=production
+PORT=3000
+
+MARKET_TIMEZONE=Asia/Kolkata
+MARKET_TIMEFRAME=30m
+
+AUTO_SCAN_ENABLED=true
+AUTO_SCAN_UNIVERSE=NIFTY_500
+AUTO_SCAN_INTERVAL_MINUTES=30
+
+SCHEDULER_MODE=internal
+CANDLE_PUBLICATION_DELAY_SECONDS=120
+
+SQLITE_PATH=./data/marketlens.db
+
+MARKETLENS_ADMIN_PASSCODE=
+CRON_SECRET=
+
+ENABLE_YAHOO_FINANCE=true
+
+DATACEDAR_API_KEY=
+TEJHQ_API_KEY=
+EODHD_API_KEY=
+ALPHA_VANTAGE_API_KEY=
+BHARATSTOCK_API_KEY=
+
+INDIANAPI_API_KEY=
+```
+
+These names are suggested configuration settings.
+
+Reuse equivalent existing configuration variables rather than introducing duplicates.
+
+Only include the new IndianAPI secret if its integration is actually implemented.
+
+Existing credentials must remain preserved.
+
+## 30. Mandatory correctness and performance tests
+
+Run all existing tests.
+
+Add focused regression tests for the following scenarios.
+
+### Test A — Automatic schedule
+
+Simulate an entire regular NSE trading session.
+
+Verify that all 13 completed candle boundaries are recognized correctly.
+
+Verify the shortened session-ending candle.
+
+### Test B — Market holidays
+
+Simulate weekends, holidays and special trading sessions.
+
+Confirm that nonexistent candles do not trigger full-market synchronization.
+
+### Test C — Automatic Nifty 500 universe
+
+Change the frontend-selected universe to another index.
+
+Verify the automatic scheduler continues using Nifty 500.
+
+### Test D — Duplicate jobs
+
+Trigger the same automatic interval multiple times.
+
+Expected:
+
+```text
+One effective synchronization job.
+One effective ranking publication.
+No duplicate external requests.
+```
+
+### Test E — Provider delay
+
+Simulate a provider returning an unfinished or stale candle.
+
+Verify that the system waits or retries without generating a false confirmed signal.
+
+### Test F — Quota exhaustion
+
+Simulate HTTP 429 and unavailable providers.
+
+Verify:
+
+- Cooldowns are respected.
+- Compatible fallback works where available.
+- Existing data remains accessible.
+- Valid available stocks are still evaluated.
+- Coverage is reported accurately.
+
+### Test G — Cached local scan
+
+Run the scanner using stored candles with external providers disabled.
+
+Expected:
+
+```text
+External market-data API requests: 0
+```
+
+### Test H — Restart recovery
+
+Interrupt a synchronization job and restart the application.
+
+Verify:
+
+- Historical data remains intact.
+- Job progress is recoverable.
+- Duplicate candles are not inserted.
+- Completed work is not downloaded again unnecessarily.
+
+### Test I — Indicator regression
+
+Compare all five indicator results before and after optimization using identical historical inputs.
+
+Preserve numerical results and original event behavior unless an identified bug is deliberately fixed.
+
+### Test J — Frontend automatic refresh
+
+Publish a new ranking snapshot.
+
+Verify that the dashboard refreshes automatically without manual page reload and without triggering unnecessary external provider calls.
+
+### Test K — Production smoke test
+
+Run the actual production build using the configured persistent storage.
+
+Verify:
+
+- Server startup.
+- Authentication.
+- Health endpoint.
+- Dashboard.
+- Stock details.
+- API settings.
+- Scheduler.
+- Graceful shutdown.
+- Database recovery.
+
+### Test L — Ranking coverage
+
+Simulate missing candles and unavailable indicators.
+
+Verify that incomplete and stale results cannot be represented as fully current, high-confidence opportunities.
+
+## 31. Update deployment documentation
+
+Update README.md to explain the final production architecture.
+
+Include:
+
+- Supported Node.js runtime.
+- Installation instructions.
+- Environment variables.
+- Local development.
+- Production build.
+- Production startup.
+- Persistent database requirements.
+- Internal scheduler configuration.
+- External scheduler configuration.
+- Nifty 500 automatic synchronization.
+- Exchange trading calendar behavior.
+- Provider limitations.
+- Required API keys.
+- Backup and restore procedure.
+- Restart recovery.
+- Health monitoring.
+- Troubleshooting.
+
+Provide generic deployment instructions suitable for a persistent VPS or compatible container hosting platform.
+
+Do not hardcode the application to a single hosting provider before the user selects one.
+
+Do not deploy automatically.
+
+## 32. Implementation priorities
+
+Complete the upgrade in this order.
+
+### Phase 1 — Audit and bug fixes
+
+- Inspect existing source code.
+- Inspect actual runtime database.
+- Fix asynchronous backend errors.
+- Fix provider parsing errors.
+- Fix timestamp handling.
+- Fix verified ranking or indicator bugs.
+
+### Phase 2 — Nifty 500 automation
+
+- Maintain verified constituents.
+- Configure automatic Nifty 500 scanning.
+- Strengthen the existing 30-minute scheduler.
+- Add persistent job locks.
+- Implement restart recovery.
+
+### Phase 3 — API optimization
+
+- Reduce redundant calls.
+- Improve provider routing.
+- Implement quota-aware synchronization.
+- Verify DataCedar and Yahoo Finance.
+- Add additional free APIs only if suitable.
+- Improve partial-coverage handling.
+
+### Phase 4 — Performance optimization
+
+- Optimize database queries.
+- Reuse mathematical computations.
+- Improve caching.
+- Optimize frontend refresh.
+- Remove verified unused dependencies.
+
+### Phase 5 — Production readiness
+
+- Verify persistent database storage.
+- Verify production startup.
+- Strengthen security.
+- Improve shutdown handling.
+- Document deployment requirements.
+
+### Phase 6 — Final validation
+
+- Run all existing tests.
+- Run new automation tests.
+- Run numerical regression tests.
+- Perform real-data end-to-end verification.
+- Measure actual request usage and execution performance.
+
+## 33. Final acceptance requirements
+
+The upgrade is complete only when:
+
+1. Nifty 500 is the default automatic scanning universe.
+2. Official constituent membership is maintained and verified.
+3. Automatic scanning works without an open browser.
+4. Synchronization runs after completed 30-minute trading candles.
+5. The final shortened closing candle is handled correctly.
+6. Non-trading sessions do not consume unnecessary API requests.
+7. Synchronization and quantitative scanning remain separate.
+8. Local stock scans consume zero external market-data API calls.
+9. All five indicator implementations remain mathematically correct.
+10. Existing ranking and opportunity classifications remain preserved.
+11. The dashboard refreshes automatically after ranking publication.
+12. API quota exhaustion is handled gracefully.
+13. Duplicate synchronization and scan jobs are prevented.
+14. Interrupted work can recover following restart.
+15. Historical data is stored persistently.
+16. New API integrations are verified against actual free-plan capabilities.
+17. No broker account or paid subscription is required.
+18. The application runs successfully in production mode.
+19. Existing functionality and authentication remain intact.
+20. All important failures are reported accurately.
+
+## 34. Final implementation report
+
+After completing the work, provide a concise report.
+
+Include actual measured results:
+
+| Metric | Before | After |
+|---|---|---|
+| Nifty 500 constituent coverage | | |
+| Historical 30M data coverage | | |
+| Current candle coverage | | |
+| Successfully evaluated stocks | | |
+| API requests per synchronization | | |
+| API requests per cached scan | | |
+| Average synchronization duration | | |
+| Average stock evaluation duration | | |
+| Database query count | | |
+| Memory usage | | |
+| Scheduler reliability | | |
+| Provider errors | | |
+| Unit tests passed | | |
+| Integration tests passed | | |
+| Production startup status | | |
+
+Additionally report:
+
+- Actual bugs identified.
+- Actual bugs fixed.
+- Performance improvements implemented.
+- Existing features preserved.
+- New free providers verified.
+- API candidates rejected and reasons.
+- New API keys required, if any.
+- TradingView reference parity status.
+- Deployment requirements.
+- Remaining operational limitations.
+
+Do not report estimated improvements as measured results.
+
+Do not claim full Nifty 500 coverage unless verified using real data.
+
+Do not claim production readiness solely because the application compiles.
+
+Do not fabricate market data or test results.
+
+Begin by auditing the existing MarketLens V4 codebase and then implement the necessary modifications directly.
+
+The application should remain familiar to the user while becoming more reliable, efficient, automated and suitable for continuous production operation.

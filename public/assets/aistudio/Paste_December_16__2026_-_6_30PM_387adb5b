@@ -1,0 +1,1641 @@
+# MARKETLENS V4 — PROFESSIONAL QUANTITATIVE SWING TRADING SCANNER
+
+## 1. Role and primary objective
+
+Act as a senior quantitative developer, financial data engineer, TypeScript architect, algorithmic strategy researcher, database engineer, security engineer and software quality assurance engineer.
+
+You are working on an EXISTING application called MarketLens V3.
+
+Your objective is to comprehensively audit, repair, optimize and upgrade the existing application into MarketLens V4, a lightweight, reliable, deterministic quantitative stock research scanner focused on identifying bullish and bearish NSE stock opportunities for a potential holding period of 1–3 trading days.
+
+Do not rebuild the entire application unnecessarily.
+
+Preserve the existing professional UI, working functionalities, indicator implementations, database records and architectural decisions wherever appropriate.
+
+Work directly on the existing repository.
+
+Do not merely provide recommendations, pseudocode or an implementation plan. Implement the changes, execute tests, inspect the results, fix discovered errors and deliver a functional application.
+
+---
+
+## 2. Non-negotiable requirements
+
+- Primary analytical timeframe: 30 minutes.
+- Intended holding period: 1–3 trading days.
+- Market: NSE Indian equities.
+- Currency: INR.
+- Exchange timezone: Asia/Kolkata.
+- Use all five existing Pine Script strategies.
+- No mandatory minimum bullish or bearish score.
+- No mandatory minimum strategy alignment count.
+- No mandatory bullish-versus-bearish score margin.
+- No broker APIs.
+- No requirement to open another Demat account.
+- No paid API dependency.
+- No automated order execution.
+- No runtime LLM or generative AI dependency for technical calculations.
+- No fabricated stock prices, candles, trading signals or provider responses.
+- No incomplete candles in strategy calculations.
+- No full backtesting dashboard or unnecessary portfolio simulation features.
+- Preserve deterministic indicator calculations and internal validation tests.
+
+The system must prioritize correctness, data integrity, freshness and computational efficiency over unnecessary functionality.
+
+Never claim that an indicator score represents a probability of a profitable trade unless that probability has been independently calibrated and validated.
+
+---
+
+## 3. Phase 1 — Comprehensive repository audit
+
+Before modifying anything, inspect the complete repository, including:
+
+- Server entry point
+- API routes
+- Data provider adapters
+- Provider manager
+- SQLite schema and migrations
+- Market synchronization jobs
+- Scheduler
+- Candle normalization logic
+- Indicator calculation modules
+- Ranking and scoring engine
+- Stock universe management
+- Frontend components
+- React hooks
+- API clients
+- Tests
+- Environment configuration
+- Build and deployment configuration
+- Third-party licenses
+- README and documentation
+
+Trace the full data lifecycle:
+
+External provider → Raw data → Validation → Candle normalization → Database → Indicator calculation → Confluence scoring → Ranking → Frontend.
+
+Identify and repair:
+
+1. Syntax errors.
+2. TypeScript errors.
+3. Runtime errors.
+4. Incorrect asynchronous operations.
+5. Unhandled promises.
+6. Race conditions.
+7. Duplicate API requests.
+8. Incorrect candle timestamps.
+9. Candle interval inconsistencies.
+10. Incorrect rolling-window calculations.
+11. Indicator initialization errors.
+12. Database duplication.
+13. Missing database indexes.
+14. Stale cache problems.
+15. Lookahead bias and repainting.
+16. Incorrect bullish or bearish signals.
+17. Missing-data scoring bias.
+18. Memory leaks.
+19. Excessive frontend re-rendering.
+20. Authentication and security weaknesses.
+
+Maintain an audit report containing:
+
+- Severity
+- Affected file and line
+- Root cause
+- Implemented fix
+- Regression test
+- Verification status
+
+Distinguish confirmed defects from suspected defects. Do not invent problems in modules that have not been inspected.
+
+---
+
+## 4. Phase 2 — Complete migration from 1H to 30M
+
+Migrate the entire active application from 1-hour candles to 30-minute candles.
+
+Create a centralized configuration equivalent to:
+
+```ts
+export const MARKET_CONFIG = {
+  exchange: "NSE",
+  timezone: "Asia/Kolkata",
+  currency: "INR",
+
+  timeframe: "30m",
+  intervalMinutes: 30,
+
+  sessionStart: "09:15",
+  sessionEnd: "15:30",
+
+  holdingPeriodMinDays: 1,
+  holdingPeriodMaxDays: 3,
+
+  candleSettlementDelayMinutes: 3,
+
+  minimumWarmupBars: 205,
+  preferredWarmupBars: 750,
+
+  defaultUniverse: "NIFTY_500",
+  defaultTopResults: 20,
+
+  engineVersion: "v4.0-30m"
+};
+```
+
+Treat the warmup values as initial defaults. Derive the actual required history from the longest lookback and recursive indicator convergence requirements.
+
+Remove hardcoded active references to hourly calculations from:
+
+- Scheduler
+- Market data providers
+- Scan routes
+- API health endpoint
+- Charts
+- Indicator configurations
+- Cache keys
+- Database queries
+- Frontend labels
+- API responses
+- Documentation
+- TradingView parity import tools
+- Data-quality diagnostics
+
+Retain historical hourly records as legacy data if necessary. Do not delete existing historical data without a migration and backup plan.
+
+### Database migration
+
+Store candle intervals explicitly.
+
+Use a unique candle identity based on:
+
+```text
+exchange + instrument_id + timeframe + candle_start
+```
+
+Never reuse 1H indicator results for 30M calculations.
+
+Never convert an existing 1H candle into two artificial 30M candles.
+
+Invalidate incompatible calculation caches using the new engine version.
+
+Preserve historical scan records with their original timeframe.
+
+---
+
+## 5. Phase 3 — NSE session-aware candle construction
+
+Implement a single canonical candle normalization engine used by every data provider.
+
+Normal NSE equity trading session:
+
+```text
+09:15–15:30 IST
+```
+
+Expected candle starts:
+
+```text
+09:15
+09:45
+10:15
+10:45
+11:15
+11:45
+12:15
+12:45
+13:15
+13:45
+14:15
+14:45
+15:15
+```
+
+The last candle ends at 15:30 and has a duration of only 15 minutes.
+
+Store the following metadata:
+
+```ts
+{
+  instrumentId,
+  exchange,
+  timeframe,
+  candleStart,
+  candleEnd,
+  durationMinutes,
+  tradingDate,
+
+  open,
+  high,
+  low,
+  close,
+  volume,
+
+  source,
+  sourceInterval,
+  adjustmentMode,
+  receivedAt,
+
+  isCompleted,
+  isSessionPartial,
+  dataQuality
+}
+```
+
+Candle requirements:
+
+- Store canonical timestamps in UTC.
+- Convert to IST for session logic and UI presentation.
+- Align aggregation to the 09:15 session opening.
+- Exclude pre-market and post-market data.
+- Handle official NSE holidays.
+- Handle special trading sessions.
+- Handle incomplete and missing constituent candles.
+- Deduplicate timestamps.
+- Sort candles chronologically.
+- Validate all OHLC relationships.
+- Reject negative volumes and non-finite prices.
+- Never forward-fill missing OHLCV values.
+- Never aggregate candles across different trading sessions.
+
+For the final 15-minute candle:
+
+- Preserve its actual duration.
+- Include it consistently in the primary TradingView-compatible calculation mode.
+- Flag the candle as a session-ending partial-duration bar.
+- Adjust supplementary relative-volume comparisons using duration or comparable historical session slots.
+- Do not modify the original Pine Script calculation silently.
+
+Do not confuse a completed 15-minute closing-session candle with an incomplete current 30-minute candle.
+
+---
+
+## 6. Phase 4 — Expand and optimize the free data provider architecture
+
+Create a capability-driven provider system.
+
+Each provider must expose a machine-readable capability profile:
+
+```ts
+interface ProviderCapabilities {
+  providerId: string;
+  supportedExchanges: string[];
+  supportedIntervals: string[];
+
+  supportsHistoricalCandles: boolean;
+  supportsIntradayCandles: boolean;
+  supportsIndexCandles: boolean;
+  supportsBatchRequests: boolean;
+  supportsCorporateActions: boolean;
+
+  maxSymbolsPerRequest?: number;
+  requestsPerSecond?: number;
+  requestsPerMinute?: number;
+  requestsPerDay?: number;
+
+  historicalLookbackDays?: number;
+  estimatedDelayMinutes?: number;
+
+  requiresApiKey: boolean;
+  freeTierAvailable: boolean;
+  usageRestrictions?: string;
+}
+```
+
+Do not assume that the existence of a provider API means it supplies free NSE intraday data.
+
+Verify provider documentation, actual endpoint capabilities, authentication, usage restrictions and free-tier entitlements.
+
+Never fabricate endpoints or pricing limits.
+
+### Provider A — Yahoo Finance
+
+Keep the existing Yahoo Finance adapter.
+
+Use it for recent NSE stock history and Nifty 50 benchmark history when access is available and permitted.
+
+Required changes:
+
+- Request 30-minute data only when interval correctness is verified.
+- Otherwise retrieve 15-minute candles and aggregate them locally into session-aligned 30-minute candles.
+- Use bounded historical requests.
+- Account for the approximately 60-calendar-day lookback limitation of 15M/30M data.
+- Do not reuse the existing hourly 730-day assumption.
+- Implement timeouts, bounded concurrency and rate-limit handling.
+- Disable aggressive repeated retries.
+- Preserve explicit unofficial-provider and data-delay labels.
+
+Reference:
+
+```text
+https://ranaroussi.github.io/yfinance/reference/api/yfinance.download.html
+```
+
+Do not add Python as a required production dependency if the existing TypeScript adapter can handle the task correctly.
+
+### Provider B — DataCedar
+
+Upgrade the existing DataCedar v3 integration.
+
+Documentation:
+
+```text
+https://datacedar.com/docs
+https://datacedar.com/pricing
+```
+
+The documented free Explorer plan supports limited recent intraday history, approximately one request per second and up to three symbols per batch.
+
+Retrieve 15-minute or 1-minute candles and aggregate them into 30-minute candles.
+
+Do not assume that native 30M requests are supported.
+
+Use DataCedar for:
+
+- Yahoo Finance fallback.
+- Repairing recent missing candles.
+- Validating high-ranked opportunities.
+- Recent-history synchronization.
+- Benchmark data only if the specific index and interval are supported.
+
+Implement actual batch support according to the documented API.
+
+Respect pagination, request limits and symbol identifiers.
+
+### Provider C — Hugging Face historical minute archive
+
+Preserve and upgrade the existing archive provider.
+
+Dataset:
+
+```text
+https://huggingface.co/datasets/xxparthparekhxx/indian-stock-market-minute-data
+```
+
+Convert the existing minute-to-hour aggregation into minute-to-30-minute aggregation.
+
+Use this provider for:
+
+- Initial historical warmup.
+- Older historical candle retrieval.
+- Indicator regression fixtures.
+- Historical gap repair where available.
+- Historical Nifty benchmark data.
+
+Use Parquet predicate filtering, symbol metadata, HTTP Range requests and row-group pruning.
+
+Never download the entire multi-gigabyte dataset during application startup.
+
+Track the dataset revision, update timestamp, adjustment conventions and data cutoff.
+
+Verify applicable market-data usage rights.
+
+Do not represent archive data as live data.
+
+### Provider D — Official NSE MCP, optional
+
+Investigate the official NSE MCP services:
+
+```text
+https://mcp.nseindia.in/bhavcopy/cm/mcp
+https://mcp.nseindia.in/cmmkt/mcp
+```
+
+Use only where the terms explicitly permit the intended application.
+
+Restrict integration to authorized informational research, security lookup, market snapshots, index information and corporate-action reference data.
+
+Do not assume that quote snapshots provide historical 30-minute OHLCV candles.
+
+Do not use this service for prohibited commercial or real-time trading purposes.
+
+Disable the integration by default if permitted usage cannot be established.
+
+### Provider E — Official Nifty Indices
+
+Preserve official constituent CSV integration.
+
+Use it for:
+
+- Nifty 50
+- Nifty 100
+- Nifty 200
+- Nifty 500
+- Nifty Midcap 150
+- Nifty Smallcap 250
+
+Refresh universe metadata periodically rather than during every scan.
+
+Maintain a cached last-known-valid universe.
+
+### Provider F — Optional reference providers
+
+Audit the existing integrations for:
+
+- TejHQ
+- BharatStock
+- EODHD
+- Alpha Vantage
+
+Investigate additional providers:
+
+- DalalOS
+- Twelve Data
+- Other documented non-broker Indian market-data providers
+
+Add new integrations only when they provide a useful, verified free capability.
+
+Keep daily providers isolated from the 30M indicator calculation pipeline.
+
+Daily data may support metadata, corporate-action validation and informational reference checks, but must never substitute for missing intraday candles.
+
+Disable paid-only, unsupported and trial-only capabilities in the normal automatic synchronization pipeline.
+
+Do not add low-quality providers solely to increase the number of integrated APIs.
+
+---
+
+## 7. Phase 5 — Intelligent provider orchestration
+
+Implement or improve an intelligent provider manager.
+
+Required operating flow:
+
+```text
+Check local database
+        ↓
+Identify missing completed candles
+        ↓
+Select eligible provider
+        ↓
+Fetch only missing interval
+        ↓
+Validate and normalize response
+        ↓
+Persist canonical candles
+        ↓
+Use fallback only when necessary
+        ↓
+Scan locally
+```
+
+Provider selection should consider:
+
+- Available quota.
+- Provider health.
+- Supported symbols.
+- Supported timeframe.
+- Data freshness.
+- Historical coverage.
+- Current cooldown state.
+- Recent response quality.
+- Batch efficiency.
+- Applicable usage restrictions.
+
+Implement provider health states:
+
+```text
+HEALTHY
+DEGRADED
+RATE_LIMITED
+COOLDOWN
+UNAVAILABLE
+NOT_CONFIGURED
+UNSUPPORTED
+```
+
+### Rate-limit management
+
+Implement:
+
+- Token-bucket or equivalent rate limiting.
+- Configurable concurrency.
+- Exponential backoff with jitter.
+- Retry-After header support.
+- Circuit breakers.
+- Request deduplication.
+- Shared in-flight request promises.
+- Batch request optimization.
+- Persistent provider usage telemetry.
+- Configurable maximum request budgets.
+
+For HTTP 429:
+
+1. Respect Retry-After.
+2. Put the affected provider into cooldown.
+3. Preserve remaining quota.
+4. Use another eligible provider where permitted.
+5. Do not launch a retry storm.
+
+Do not rotate IP addresses or accounts to circumvent provider restrictions.
+
+---
+
+## 8. Phase 6 — Major API consumption optimization
+
+This is one of the highest-priority requirements.
+
+The application must not call every provider for every stock.
+
+### A. Separate synchronization and scanning
+
+Preserve the existing separation:
+
+```text
+POST /api/sync/run
+POST /api/scans/run
+```
+
+A stock scan must perform ZERO external market-data API requests.
+
+All five strategies must use locally cached candles.
+
+Repeatedly clicking Scan must not consume market-data quota.
+
+### B. Incremental updates
+
+For each stock, store:
+
+```text
+lastSuccessfulSync
+lastCompletedCandle
+lastProviderUsed
+lastValidatedCandle
+missingIntervals
+nextEligibleSync
+```
+
+Fetch only missing candles plus a small configurable overlap window to detect corrections.
+
+Do not download the complete historical dataset repeatedly.
+
+### C. Fetch benchmark once
+
+Fetch Nifty 50 benchmark candles once per synchronization cycle.
+
+Share the same cached benchmark series across all stocks.
+
+Never request Nifty 50 separately for each Mansfield RS calculation.
+
+### D. Batch synchronization
+
+Use batch requests whenever supported.
+
+For example:
+
+```text
+500 stocks × 13 updates/day
+= 6,500 symbol refreshes/day
+
+With 3 stocks per request:
+ceil(500 / 3) × 13
+= approximately 2,171 requests/day
+```
+
+This is an illustrative upper-bound workload before additional pagination, retries, validation and quota optimization.
+
+Measure actual provider usage.
+
+If the selected universe cannot be refreshed completely within the available budgets, expose reduced coverage and data freshness honestly.
+
+### E. Synchronization priority
+
+Prioritize:
+
+1. Stocks missing their latest completed candle.
+2. Previously identified high-ranked opportunities.
+3. User watchlist stocks.
+4. Recently active breakout candidates.
+5. Stocks with recoverable data gaps.
+6. Remaining stocks in the universe.
+
+Implement fairness and maximum acceptable staleness so that lower-priority stocks are not permanently starved.
+
+For the selected universe, calculate all stocks that have valid cached data. Do not present partial coverage as a complete market scan.
+
+### F. Selective cross-provider validation
+
+Use a secondary provider only for:
+
+- Suspicious price movements.
+- Missing candles.
+- Corporate-action discrepancies.
+- A small rotating sample of stocks.
+- Newly generated signals.
+- Top-ranked bullish and bearish candidates.
+
+Do not validate every candle against every provider.
+
+Never blindly average OHLCV values across providers.
+
+Check timestamps, adjustment conventions and source reliability before comparing candles.
+
+Quarantine unresolved discrepancies.
+
+### G. Avoid unnecessary polling
+
+Provider status endpoints must read cached telemetry by default.
+
+Frontend polling must not trigger data-provider requests.
+
+Live provider probes must be manual or separately budgeted.
+
+---
+
+## 9. Phase 7 — Audit and preserve all five strategies
+
+The existing five Pine Script strategies are the core of this application.
+
+Preserve their mathematical logic, attribution and applicable licenses.
+
+Do not replace them with generic RSI/MACD strategies.
+
+### Strategy 1 — Swing Trader PRO
+
+Preserve the existing implementation, including:
+
+- EMA10
+- EMA21
+- SMA50
+- SMA200
+- SuperTrend
+- RSI
+- Relative Volume
+- ATR
+- Breakout signals
+- Pullback signals
+- Breakdown signals
+- Failed-rally signals
+- Internal position-state logic
+
+Audit:
+
+- Crossing conditions.
+- Trend-state initialization.
+- ATR calculation.
+- Recursive SuperTrend logic.
+- Stop-first state transitions.
+- Gap handling.
+- Incorrect future-candle references.
+- Signal repetition.
+
+### Strategy 2 — Mansfield Relative Strength
+
+Preserve the relative-strength calculation:
+
+```text
+Ratio = Stock close / Nifty 50 close
+
+Mansfield RS =
+((Ratio / SMA(Ratio, 200)) - 1) × 100
+```
+
+Both stock and benchmark candles must use exactly the same normalized 30M candle-start timestamp.
+
+Never use a daily benchmark to calculate 30M Mansfield RS.
+
+Never substitute an ETF for Nifty 50 silently.
+
+If benchmark history is unavailable, mark the indicator as unavailable.
+
+Do not represent missing benchmark data as zero relative strength.
+
+### Strategy 3 — Squeeze Momentum Indicator
+
+Preserve LazyBear's implementation.
+
+Audit:
+
+- Bollinger Bands.
+- Keltner Channels.
+- Squeeze-on and squeeze-off states.
+- Linear regression momentum.
+- Momentum acceleration.
+- Momentum deceleration.
+- Histogram direction.
+
+Preserve both existing EXACT_SOURCE and CORRECTED modes.
+
+Display which mode is active.
+
+Do not silently change between them.
+
+### Strategy 4 — Chandelier Exit
+
+Preserve:
+
+- ATR period.
+- ATR multiplier.
+- Long trailing stop.
+- Short trailing stop.
+- Recursive state.
+- Direction changes.
+- Buy and sell signals.
+
+Ensure the previous-state references are mathematically consistent with the original Pine Script.
+
+### Strategy 5 — VCP Minervini
+
+Preserve the existing volatility contraction and pivot-breakout logic.
+
+Audit:
+
+- Contraction structure.
+- Pivot confirmation.
+- Volatility contraction.
+- Volume contraction.
+- Breakout detection.
+- Pattern-state transitions.
+- Pivot-related lookahead and repainting.
+
+VCP is a bullish-only strategy.
+
+The absence of a VCP pattern must NEVER count as bearish evidence.
+
+### Parameter adaptation policy
+
+The five original strategies were designed with specific bar-based periods.
+
+Changing from 1H to 30M changes the actual elapsed trading time represented by those periods.
+
+Implement two clearly separated profiles if needed:
+
+```text
+SOURCE_PARITY_30M
+EXPERIMENTAL_SWING_30M
+```
+
+SOURCE_PARITY_30M must preserve the existing source indicator periods and semantics while operating on 30M candles.
+
+EXPERIMENTAL_SWING_30M may use alternative periods only after documented evaluation.
+
+Keep SOURCE_PARITY_30M as the default until the experimental configuration demonstrates reliable out-of-sample improvements.
+
+Do not arbitrarily optimize indicator parameters to manufacture attractive historical performance.
+
+---
+
+## 10. Phase 8 — Improve bullish and bearish ranking
+
+The application must display two primary ranked lists:
+
+```text
+BULLISH OPPORTUNITIES
+BEARISH OPPORTUNITIES
+```
+
+Remove mandatory qualification rules such as:
+
+```text
+Score >= 65
+At least 3/4 strategies aligned
+Bullish-bearish margin >= 15
+```
+
+These conditions must not determine whether a valid evaluated stock appears in a directional ranking.
+
+However, removing qualification thresholds does not mean ranking corrupted, stale or insufficient data as reliable opportunities.
+
+### Independent directional scores
+
+Calculate:
+
+```text
+Bullish Score: 0–100
+Bearish Score: 0–100
+```
+
+Maintain independent bullish and bearish scoring components.
+
+Preserve existing strategy weights as the initial configuration after auditing them.
+
+Verify that the difference between bullish and bearish denominators does not introduce systematic directional bias.
+
+The existing bullish denominator of 100 and bearish denominator of 85 must be evaluated carefully because VCP contributes only bullish evidence.
+
+### Direction assignment
+
+For valid evaluated stocks:
+
+```text
+If bullish evidence dominates:
+    Bullish list
+
+If bearish evidence dominates:
+    Bearish list
+```
+
+Exact ties should be marked neutral or mixed rather than creating an artificial directional signal.
+
+Use a deterministic tie-breaking and sorting policy.
+
+Do not duplicate the same stock across both primary lists.
+
+Show separate data-unavailable diagnostics for stocks that cannot be evaluated.
+
+### Missing-indicator handling
+
+Normalize scores according to the available applicable strategy evidence.
+
+Also expose:
+
+```text
+Available strategies
+Missing strategies
+Strategy coverage
+Warmup status
+Signal agreement
+Data confidence
+```
+
+Do not allow a stock with only one available indicator to appear equally reliable as a stock with complete five-strategy coverage simply because both have a normalized score of 100.
+
+### Supplementary ranking factors
+
+In addition to the original five-strategy confluence, implement a separately visible opportunity-quality score.
+
+Consider:
+
+- Signal freshness.
+- Momentum strength.
+- Trend consistency.
+- Relative volume.
+- Liquidity.
+- Breakout proximity.
+- Volatility.
+- Data freshness.
+- Data completeness.
+- Conflicting directional evidence.
+- Distance from invalidation level.
+
+An initial experimental ranking configuration may be:
+
+```text
+Strategy confluence      60%
+Signal freshness         15%
+Liquidity quality        10%
+Setup quality            10%
+Data confidence           5%
+```
+
+These weights are engineering defaults, not empirically validated trading parameters.
+
+Make them configurable.
+
+Keep the original strategy confluence visible separately.
+
+Do not label the resulting opportunity score as win probability or expected return.
+
+---
+
+## 11. Phase 9 — Optimize for a 1–3 trading-day horizon
+
+The application should prioritize recently developing setups rather than stocks that have already completed a substantial move.
+
+Evaluate all strategies using 30M candles only.
+
+For a normal NSE session, approximately 13 session-aligned candles represent one trading day.
+
+Useful contextual windows include:
+
+```text
+13 candles  ≈ 1 trading day
+26 candles  ≈ 2 trading days
+39 candles  ≈ 3 trading days
+65 candles  ≈ 5 trading days
+130 candles ≈ 10 trading days
+```
+
+Handle shortened sessions appropriately.
+
+Use supplementary features such as:
+
+### Trend quality
+
+- EMA alignment.
+- EMA slopes.
+- Trend persistence.
+- Price distance from moving averages.
+- Higher-high and higher-low structure.
+- Lower-high and lower-low structure.
+
+### Signal freshness
+
+Distinguish:
+
+```text
+NEW_SIGNAL
+ACTIVE_SETUP
+CONTINUING_TREND
+EXTENDED_MOVE
+WEAKENING_SIGNAL
+```
+
+Track the number of completed candles since the latest genuine signal.
+
+Do not reset signal age merely because a continuing indicator remains bullish or bearish.
+
+### Momentum quality
+
+Measure:
+
+- RSI direction.
+- Squeeze histogram acceleration.
+- Mansfield RS slope.
+- ATR-normalized price movement.
+- Momentum deterioration.
+
+### Volume and liquidity
+
+Calculate volume and traded-value proxies using valid 30M data.
+
+Compare intraday volume with appropriate historical session slots where sufficient data exists.
+
+Do not compare the final 15-minute candle directly with a full 30-minute candle without accounting for the duration difference.
+
+### Setup quality
+
+Distinguish:
+
+- Fresh breakout.
+- Breakout retest.
+- Trend pullback.
+- Volatility contraction.
+- Fresh breakdown.
+- Failed rally.
+- Extended momentum.
+- Mixed setup.
+
+### Overnight risk context
+
+Where authorized reference data is available, flag:
+
+- Upcoming earnings.
+- Corporate announcements.
+- Stock splits.
+- Bonus issues.
+- Unusual price gaps.
+- Illiquidity.
+- Abnormally high volatility.
+
+These factors should provide risk context without introducing hidden mandatory qualification thresholds.
+
+Do not create another complex strategy that replaces the five original strategies.
+
+---
+
+## 12. Phase 10 — Trading research levels
+
+For each valid ranked stock, display optional technically derived research levels:
+
+- Current completed-candle close.
+- Potential breakout or breakdown level.
+- Recent support.
+- Recent resistance.
+- Relevant Chandelier Exit level.
+- ATR.
+- ATR percentage.
+- Technical invalidation level.
+- Nearby structural price levels.
+- Illustrative reward-to-risk ratio where calculable.
+- Signal age.
+- Intended research horizon.
+
+Levels must be derived mathematically from actual data.
+
+Do not fabricate targets based on arbitrary percentage returns.
+
+Do not imply that an illustrative target is guaranteed to be reached within three days.
+
+If meaningful levels cannot be calculated, return null and explain why.
+
+For bearish opportunities, display:
+
+```text
+Bearish market outlook — overnight shorting of cash equities
+requires an appropriate permitted instrument or borrowing arrangement.
+```
+
+Do not assume that every bearish stock can be shorted and held overnight through a regular cash-equity order.
+
+---
+
+## 13. Phase 11 — Data quality and warmup intelligence
+
+Implement explicit data-quality classifications:
+
+```text
+VERIFIED
+VALID_SINGLE_SOURCE
+STALE
+INCOMPLETE_HISTORY
+INSUFFICIENT_WARMUP
+MISSING_BENCHMARK
+PROVIDER_CONFLICT
+UNAVAILABLE
+```
+
+Track:
+
+- Number of valid completed candles.
+- Expected candle count.
+- Missing candle count.
+- Coverage percentage.
+- Latest completed candle time.
+- Latest received timestamp.
+- Provider delay.
+- Source provider.
+- Adjustment mode.
+- Corporate-action consistency.
+- Indicator availability.
+
+The existing preferred warmup of 750 candles requires approximately 58 normal trading sessions at 13 candles per session.
+
+Recent Yahoo Finance history alone may not provide sufficient full warmup.
+
+Use the historical minute archive where available and permitted, while ensuring consistent corporate-action adjustments.
+
+Do not mix adjusted historical prices with incompatible raw recent prices.
+
+If warmup is insufficient:
+
+- Continue calculating only mathematically valid indicators.
+- Expose the unavailable indicators.
+- Lower data-confidence classification.
+- Do not fabricate historical candles.
+
+If the latest expected completed candle is missing, clearly mark the result stale.
+
+Keep the last known ranking available as a dated historical snapshot, but never label it as a fresh scan.
+
+---
+
+## 14. Phase 12 — Database and computational optimization
+
+Preserve SQLite WAL for compatible single-instance deployments.
+
+Inspect existing schema and implement safe migrations.
+
+Ensure appropriate indexes for:
+
+```text
+instrument_id + timeframe + candle_start
+
+exchange + instrument_id
+
+scan_id + direction + rank
+
+provider_id + request_timestamp
+```
+
+Use:
+
+- Prepared statements.
+- Batched inserts.
+- Transaction-based upserts.
+- Indexed range queries.
+- Bounded memory usage.
+- Calculation-result caching.
+- Benchmark-series caching.
+- Cache invalidation on candle corrections.
+
+Load only the history required by the indicators instead of loading the complete archive for every scan.
+
+Optimize rolling computations where mathematically safe:
+
+- Rolling sums.
+- Rolling means.
+- Rolling standard deviation.
+- Rolling extrema.
+- EMA state updates.
+- ATR state updates.
+- Incremental indicator calculations.
+
+For recursive indicators, checkpoint internal state and recompute when historical candles are corrected.
+
+Do not change mathematical results merely to gain performance.
+
+Use worker threads only if profiling proves that synchronous calculations materially block the server.
+
+Avoid unnecessary infrastructure and paid services.
+
+---
+
+## 15. Phase 13 — Scheduler redesign
+
+Replace the hourly scheduler with a session-aware 30M scheduler.
+
+Normal completed candle times:
+
+```text
+09:45
+10:15
+10:45
+11:15
+11:45
+12:15
+12:45
+13:15
+13:45
+14:15
+14:45
+15:15
+15:30
+```
+
+Schedule synchronization after a configurable provider-settlement delay.
+
+For example:
+
+```text
+09:48
+10:18
+10:48
+...
+15:18
+15:33
+```
+
+Verify whether the expected completed candle is actually available before marking synchronization successful.
+
+If not, use a bounded delayed retry subject to provider quota.
+
+Implement:
+
+- Market calendar awareness.
+- Weekend and holiday exclusion.
+- Special session support.
+- Persistent job state.
+- Idempotency.
+- Duplicate-job prevention.
+- Job timeout.
+- Overlap prevention.
+- Job recovery after restart.
+- Partial synchronization reporting.
+
+Replace or version the existing endpoint:
+
+```text
+POST /api/jobs/hourly-scan
+```
+
+with:
+
+```text
+POST /api/jobs/30m-scan
+```
+
+Protect it using a server-side cron secret.
+
+Ensure internal scheduler and external cron cannot execute duplicate jobs for the same completed candle.
+
+For serverless deployments, do not rely exclusively on in-process timers.
+
+---
+
+## 16. Phase 14 — Simplify the frontend
+
+Preserve the current professional financial-terminal design.
+
+Prioritize functionality over unnecessary animations and decorative elements.
+
+### Main dashboard
+
+Display:
+
+```text
+MARKETLENS V4
+30M QUANTITATIVE SWING SCANNER
+Research Horizon: 1–3 Trading Days
+```
+
+Top-level metrics:
+
+- Market status.
+- Selected universe.
+- Total stocks.
+- Successfully evaluated stocks.
+- Bullish stocks.
+- Bearish stocks.
+- Neutral or mixed stocks.
+- Stale stocks.
+- Unavailable stocks.
+- Latest synchronization.
+- Latest scan.
+- Latest expected completed candle.
+- Provider availability.
+- Scan coverage.
+
+### Two primary stock-ranking tables
+
+Bullish Opportunities and Bearish Opportunities.
+
+Each table should contain:
+
+```text
+Rank
+Stock symbol
+Stock name
+Last completed close
+Opportunity score
+Strategy confluence
+Aligned strategies
+Latest setup
+Signal age
+Relative volume
+Mansfield RS
+ATR %
+Data quality
+Last updated
+```
+
+Default to the top 20 per direction.
+
+Allow viewing all evaluated directional stocks.
+
+Add:
+
+- Search.
+- Universe selection.
+- Sorting.
+- Optional filtering.
+- Pagination or virtualized rows.
+- Stock-details drawer.
+- Watchlist functionality if already supported.
+
+Do not apply hidden default qualification filters.
+
+### Stock-detail panel
+
+Display:
+
+- 30M candlestick chart.
+- Volume chart.
+- EMA and SMA overlays.
+- SuperTrend.
+- Chandelier Exit.
+- Recent support and resistance.
+- Strategy signals.
+- Indicator-by-indicator breakdown.
+- Ranking explanation.
+- Data-source information.
+- Data-quality warnings.
+
+### Data and API dashboard
+
+Show:
+
+- Provider name.
+- Provider status.
+- Supported intervals.
+- Used quota.
+- Remaining quota where known.
+- Successful requests.
+- Failed requests.
+- Rate-limit events.
+- Last synchronization.
+- Cooldown state.
+- Average response time.
+- Actual stocks covered.
+
+Do not show fabricated provider health or quota values.
+
+### Remove unnecessary features
+
+Remove or disable:
+
+- Full backtesting dashboard.
+- Complex portfolio simulation.
+- Monte Carlo simulation.
+- Automated trading.
+- Unnecessary AI chat.
+- Redundant daily analytics screens.
+- Unnecessary repeated API status probes.
+- Unused dependencies and unreachable routes.
+
+Retain indicator parity verification, data-quality diagnostics and internal research-validation tools.
+
+---
+
+## 17. Phase 15 — Security and reliability
+
+Audit the existing Express server and environment configuration.
+
+Specifically inspect:
+
+- Hardcoded hourly health response.
+- Error middleware ordering.
+- Unknown API routes falling through to the SPA.
+- Error information exposed in production.
+- Global unhandled rejection handling.
+- Body-size limits.
+- Proxy trust configuration.
+- Admin authentication.
+- First-run account claiming.
+- Session-secret persistence.
+- Cron authentication.
+- Provider API-key handling.
+
+Add or repair:
+
+- Protected administrative endpoints.
+- Input validation.
+- Request-size limits appropriate to each endpoint.
+- API request rate limiting.
+- Secure session cookies.
+- CSRF protection where applicable.
+- Constant-time secret comparison where appropriate.
+- Sanitized production error responses.
+- Structured logs.
+- Graceful shutdown.
+- Safe database initialization.
+
+Never expose provider API keys in browser JavaScript, API responses, logs or source control.
+
+Do not allow first-run administrative claiming on a publicly exposed production instance without secure bootstrap authorization.
+
+Update `.env.example` with every genuinely supported environment variable, including session-secret configuration.
+
+Keep `.env` files and database files excluded from source control.
+
+---
+
+## 18. Phase 16 — Deployment and persistent storage
+
+The existing README identifies SQLite persistence as a potential problem on stateless Cloud Run instances.
+
+Resolve or clearly configure this limitation.
+
+Support two deployment modes:
+
+```text
+LOCAL_PERSISTENT
+CLOUD_PERSISTENT
+```
+
+For local deployment:
+
+- Persist SQLite in a dedicated data directory.
+- Use safe database backup procedures.
+- Preserve WAL consistency.
+
+For cloud deployment:
+
+- Use a compatible persistent storage architecture.
+- Verify that the selected filesystem supports SQLite locking and WAL semantics.
+- Do not assume that an object-storage bucket or arbitrary network-mounted filesystem is suitable for SQLite WAL.
+- Consider an optional persistent PostgreSQL or Supabase adapter if the existing storage architecture permits it.
+
+Do not introduce unnecessary cloud costs.
+
+Never present an ephemeral container database as durable production storage.
+
+Pin and document a Node.js version compatible with:
+
+- Native `node:sqlite`.
+- TypeScript execution.
+- Vite.
+- Express.
+- Existing dependencies.
+
+Verify the production startup command.
+
+Ensure production mode serves the compiled frontend rather than unintentionally starting the Vite development server.
+
+Preserve AI Studio-specific HMR settings and asset-copy behavior unless a confirmed defect requires changes.
+
+---
+
+## 19. Phase 17 — Testing and validation
+
+Do not declare the application complete merely because the UI loads.
+
+### Unit tests
+
+Create or update tests for:
+
+- Session-aware 30M aggregation.
+- Final 15-minute closing-session candle.
+- Timestamp normalization.
+- Duplicate removal.
+- Missing candle handling.
+- Invalid OHLC rejection.
+- EMA.
+- SMA.
+- RSI.
+- ATR.
+- SuperTrend.
+- Mansfield RS.
+- Squeeze Momentum.
+- Chandelier Exit.
+- VCP.
+- Bullish and bearish scoring.
+- Missing-strategy normalization.
+- Signal freshness.
+- Direction assignment.
+- Cache invalidation.
+
+### Provider tests
+
+Test:
+
+- Successful requests.
+- Empty responses.
+- Malformed responses.
+- Unsupported symbols.
+- HTTP 429.
+- HTTP 401 and 403.
+- HTTP 500.
+- Network timeouts.
+- Provider cooldown.
+- Fallback.
+- Batch limits.
+- Pagination.
+- Delayed candles.
+- Unexpected candle intervals.
+- Provider disagreement.
+
+Use deterministic fixtures and mocks for automated provider tests.
+
+Do not consume real API quotas during routine test execution.
+
+### TradingView parity
+
+Upgrade the existing parity verification tool from 1H to 30M.
+
+For each of the five indicators, support importing TradingView-exported candle and indicator values.
+
+Compare:
+
+- Numeric indicator outputs.
+- Direction states.
+- Signal timestamps.
+- Breakout events.
+- Pivot confirmation timing.
+- Recursive state transitions.
+
+Use documented numerical tolerances.
+
+If TradingView reference data is unavailable, report:
+
+```text
+TRADINGVIEW_PARITY_NOT_VERIFIED
+```
+
+Never claim parity based solely on internal tests.
+
+### Lightweight strategy validation
+
+Although the user-facing backtesting dashboard is to be removed, retain an internal offline evaluation script.
+
+Evaluate historical ranked candidates against forward returns over:
+
+- 1 trading day.
+- 2 trading days.
+- 3 trading days.
+
+Measure:
+
+- Directional hit rate.
+- Top 5, top 10 and top 20 results.
+- Rank correlation with forward returns.
+- Median forward return.
+- Maximum adverse excursion.
+- Signal frequency.
+- Performance after illustrative transaction costs.
+- Results across different market regimes.
+
+Use chronological validation, a separate final holdout period, realistic execution timing and point-in-time data where available.
+
+Prevent lookahead leakage, survivorship bias and overlapping-horizon leakage.
+
+Do not optimize parameters on the final holdout set.
+
+The objective is to determine whether the ranking has useful predictive information, not to manufacture profitable historical results.
+
+If evidence is insufficient, report the strategy as unvalidated.
+
+### Performance and integration tests
+
+Verify:
+
+- Repeated scans perform zero external provider calls.
+- Repeated status requests perform zero external provider calls.
+- Identical inputs produce identical ranking outputs.
+- Existing historical records survive migration.
+- Concurrent synchronization jobs do not duplicate work.
+- Provider failures do not crash the application.
+- Stale data is never marked fresh.
+- Every selected stock is accounted for.
+- Production build and startup succeed.
+
+Measure scan time, synchronization time, memory consumption and database growth for Nifty 50 and Nifty 500.
+
+Report actual measured results rather than invented performance claims.
+
+---
+
+## 20. Phase 18 — Final acceptance criteria
+
+The upgrade is complete only when:
+
+1. The primary application operates on completed 30M candles.
+2. All five existing strategies remain operational.
+3. Strategy formulas and licensing notices are preserved.
+4. Bullish and bearish ranking works without mandatory score thresholds.
+5. Missing indicators are correctly identified.
+6. Data freshness is visible.
+7. Stock scanning performs zero external API calls.
+8. Provider fallback works.
+9. Rate-limit handling works.
+10. Historical warmup is implemented.
+11. The final NSE session candle is handled correctly.
+12. Market holidays are handled correctly.
+13. Duplicate synchronization jobs are prevented.
+14. Existing 1H data is isolated from 30M calculations.
+15. Persistent database requirements are resolved or clearly configured.
+16. Sensitive keys remain server-side.
+17. The frontend displays valid ranked results.
+18. Unnecessary features are removed.
+19. Automated tests pass.
+20. Production build succeeds.
+
+Run the appropriate repository commands, including:
+
+```bash
+npm run lint
+npm run test
+npm run build
+```
+
+Inspect the scripts themselves and repair test discovery if necessary.
+
+Verify production startup and basic API smoke tests.
+
+If an external provider cannot be tested because credentials are missing, report that provider as NOT_CONFIGURED or NOT_LIVE_VERIFIED rather than claiming it works.
+
+---
+
+## 21. Final implementation report
+
+After implementation, provide a structured report containing:
+
+### A. Bugs fixed
+
+List actual bugs, affected files, root causes and fixes.
+
+### B. Changed files
+
+List created, modified and removed files.
+
+### C. API integrations
+
+For each provider, state:
+
+- Whether implemented.
+- Whether live-tested.
+- Supported NSE intervals.
+- Required API key.
+- Free-tier limitations.
+- Usage restrictions.
+- Role in the system.
+
+### D. Optimization results
+
+Report measured or explicitly estimated:
+
+- API requests before and after.
+- Scan execution time.
+- Synchronization duration.
+- Cache hit rate.
+- Database size.
+- Memory usage.
+
+### E. Strategy verification
+
+Report:
+
+- Unit-test results.
+- TradingView parity status.
+- Historical validation status.
+- Known indicator limitations.
+
+### F. Setup instructions
+
+Provide:
+
+- Required environment variables.
+- Free API registration links.
+- Local startup commands.
+- Cloud deployment instructions.
+- Persistent storage configuration.
+- Scheduler configuration.
+
+### G. Remaining limitations
+
+Disclose anything that remains incomplete, unverified, dependent on API credentials or restricted by provider terms.
+
+Do not declare live-trading readiness solely on the basis of passing software tests.
+
+The final application should function as an efficient, transparent and reproducible quantitative research scanner that ranks potential bullish and bearish NSE setups for a 1–3 trading-day horizon using the five original strategies on 30-minute candles.
+
+Begin with the repository audit, then implement the changes systematically. Continue through testing and repair rather than stopping after producing a plan.
