@@ -287,15 +287,19 @@ export const Dashboard: React.FC<DashboardProps> = ({
 
           <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 text-xs">
             <div className="rounded border border-slate-800 bg-[#121929] p-2.5">
-              <div className="text-[10px] text-slate-400">Advances / Declines</div>
+              <div className="text-[10px] text-slate-400">Advances / Declines / Unchanged</div>
               <div className="font-mono text-sm font-semibold mt-0.5">
                 <span className="text-emerald-300">{breadth.advances}</span>
                 <span className="text-slate-500 mx-1">/</span>
                 <span className="text-rose-300">{breadth.declines}</span>
+                <span className="text-slate-500 mx-1">/</span>
+                <span className="text-slate-300">{breadth.unchanged ?? 0}</span>
               </div>
               <div className="text-[10px] text-slate-500 mt-0.5">
                 Above EMA21:{' '}
                 {typeof breadth.pctAboveEma21 === 'number' ? `${breadth.pctAboveEma21.toFixed(0)}%` : '—'}
+                {breadth.metricDenominators ? ` (n=${breadth.metricDenominators.ema21})` : ''}
+                {(breadth.missingPriceCount ?? 0) > 0 ? ` · ${breadth.missingPriceCount} no px` : ''}
               </div>
             </div>
             <div className="rounded border border-slate-800 bg-[#121929] p-2.5">
@@ -306,11 +310,15 @@ export const Dashboard: React.FC<DashboardProps> = ({
                 {typeof breadth.pctAboveSma200 === 'number' ? `${breadth.pctAboveSma200.toFixed(0)}%` : '—'}
               </div>
               <div className="text-[10px] text-slate-500 mt-0.5">
-                Valid base: {breadth.validCoverageCount} stocks
+                {breadth.metricDenominators
+                  ? `Valid n: ${breadth.metricDenominators.sma50} / ${breadth.metricDenominators.sma200}`
+                  : `Valid base: ${breadth.validCoverageCount} stocks`}
               </div>
             </div>
             <div className="rounded border border-slate-800 bg-[#121929] p-2.5 sm:col-span-2">
-              <div className="text-[10px] text-slate-400 mb-1">Top Sectors (by Avg Trend &amp; Valid Breadth)</div>
+              <div className="text-[10px] text-slate-400 mb-1">
+                Top Sectors (Watch-Eligible Avg Trend Rank &amp; Valid Breadth)
+              </div>
               {!Array.isArray(breadth.sectorRanking) || breadth.sectorRanking.length === 0 ? (
                 <div className="text-[11px] text-slate-500">No sector classifications with valid coverage yet.</div>
               ) : (

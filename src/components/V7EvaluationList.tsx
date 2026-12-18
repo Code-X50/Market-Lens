@@ -120,7 +120,12 @@ export const V7EvaluationList: React.FC<V7EvaluationListProps> = ({
               <th className="py-2.5 px-3 text-right">Next Trigger</th>
               <th className="py-2.5 px-3 text-right">Resistance (Room)</th>
               <th className="py-2.5 px-3 text-right">Invalidation</th>
-              <th className="py-2.5 px-3 text-right">Opp. Score</th>
+              <th
+                className="py-2.5 px-3 text-right"
+                title="Deterministic 0-100 ranking (not a win probability)"
+              >
+                Opp. Rank
+              </th>
               <th className="py-2.5 px-3 text-right">Age</th>
               <th className="py-2.5 px-3 text-right">Actions</th>
             </tr>
@@ -380,7 +385,7 @@ const ExpandedEvaluationDetails: React.FC<{
         </ul>
         <div className="rounded bg-[#111827] border border-slate-800 p-2.5 font-mono space-y-1">
           <div className="flex justify-between">
-            <span className="text-slate-400 font-sans">Trend Strength</span>
+            <span className="text-slate-400 font-sans">Trend Rank (not probability)</span>
             <span className="text-slate-100">{item.scores.trendStrength.toFixed(1)} / 100</span>
           </div>
           <div className="flex justify-between">

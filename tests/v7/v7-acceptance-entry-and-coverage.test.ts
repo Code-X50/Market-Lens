@@ -202,6 +202,9 @@ function makeControlPlan(symbol: string, overrides?: Partial<V7SetupPlan>): V7Se
     mainPivot: 110,
     pivotSource: 'LUXALGO_2H',
     referenceAtr: 4,
+    // V7.2: valid armed fixture must carry a real prior armingTime (no guessed arming timestamps)
+    armingTime: '2026-12-16T10:00:00.000Z',
+    watchOnlyIncomplete: false,
     invalidationLevel: 98,
     supportReference: 98.4,
     supportSource: 'TIGHT_BASE_3D_LOW',

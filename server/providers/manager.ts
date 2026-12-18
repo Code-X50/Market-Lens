@@ -1615,6 +1615,159 @@ export class ProviderManager {
       throw err;
     }
   }
+
+  /**
+   * Managed V7 daily candle fetcher routed through ProviderManager.
+   * Records telemetry/cooldowns, validates OHLCV integrity, and never synthesizes missing prices.
+   */
+  async fetchV7DailyCandles(
+    db: DatabaseSync,
+    params: {
+      symbol: string;
+      exchange: 'NSE' | 'BSE';
+      from: string;
+      to: string;
+      adjustmentMode: AdjustmentMode;
+    }
+  ): Promise<DailyCandle[]> {
+    const startedAt = Date.now();
+    try {
+      const raw = await this.yahoo.fetchHistoricalDaily(params);
+      const valid = validateCandles(raw).validCandles.filter(
+        (c): c is DailyCandle =>
+          Boolean(c.sessionDate) &&
+          (!c.timeframe || c.timeframe === '1d') &&
+          Number.isFinite(c.open) &&
+          Number.isFinite(c.high) &&
+          Number.isFinite(c.low) &&
+          Number.isFinite(c.close) &&
+          c.open > 0 &&
+          c.high >= Math.max(c.open, c.close, c.low) &&
+          c.low <= Math.min(c.open, c.close, c.high)
+      );
+      this.recordProviderTelemetry(db, 'YAHOO', {
+        requestsDelta: 1,
+        successDelta: valid.length > 0 ? 1 : 0,
+        responseMs: Date.now() - startedAt,
+        lastVerifiedCandle: valid.length > 0 ? valid[valid.length - 1].sessionDate : undefined,
+        lastError: null,
+      });
+      return valid;
+    } catch (err) {
+      this.recordV7YahooErrorTelemetry(db, err, 'V7 daily fetch error');
+      throw err;
+    }
+  }
+
+  /**
+   * Managed V7 30M intraday candle fetcher routed through ProviderManager.
+   * Strictly rejects EOD/1D substitution and malformed/inverted OHLCV; never synthesizes prices.
+   */
+  async fetchV7Intraday30mCandles(
+    db: DatabaseSync,
+    params: {
+      symbol: string;
+      exchange: 'NSE' | 'BSE';
+      fromMs: number;
+      toMs: number;
+      adjustmentMode: AdjustmentMode;
+      includeShortenedClosingCandle?: boolean;
+    }
+  ): Promise<MarketCandle[]> {
+    const startedAt = Date.now();
+    try {
+      const raw = await this.yahoo.fetchHistorical30m(params);
+      const valid = validateCandles(raw).validCandles.filter(
+        (c): c is MarketCandle =>
+          c.timeframe === '30m' &&
+          Boolean(c.candleStart && c.candleEnd) &&
+          typeof c.durationMinutes === 'number' &&
+          c.durationMinutes > 0 &&
+          c.durationMinutes <= 30 &&
+          Number.isFinite(c.open) &&
+          Number.isFinite(c.high) &&
+          Number.isFinite(c.low) &&
+          Number.isFinite(c.close) &&
+          c.open > 0 &&
+          c.high >= Math.max(c.open, c.close, c.low) &&
+          c.low <= Math.min(c.open, c.close, c.high)
+      );
+      this.recordProviderTelemetry(db, 'YAHOO', {
+        requestsDelta: 1,
+        successDelta: valid.length > 0 ? 1 : 0,
+        responseMs: Date.now() - startedAt,
+        lastVerifiedCandle: valid.length > 0 ? valid[valid.length - 1].candleStart : undefined,
+        lastError: null,
+      });
+      return valid;
+    } catch (err) {
+      this.recordV7YahooErrorTelemetry(db, err, 'V7 30M fetch error');
+      throw err;
+    }
+  }
+
+  /**
+   * Managed V7 benchmark daily candle fetcher routed through ProviderManager.
+   */
+  async fetchV7BenchmarkDaily(
+    db: DatabaseSync,
+    params: { benchmarkSymbol: string; from: string; to: string }
+  ): Promise<BenchmarkCandle[]> {
+    const startedAt = Date.now();
+    try {
+      const raw = await this.yahoo.fetchBenchmarkHistory(params);
+      const valid = raw.filter(
+        (c) =>
+          Boolean(c.sessionDate) &&
+          Number.isFinite(c.open) &&
+          Number.isFinite(c.high) &&
+          Number.isFinite(c.low) &&
+          Number.isFinite(c.close) &&
+          c.open > 0 &&
+          c.high >= Math.max(c.open, c.close, c.low) &&
+          c.low <= Math.min(c.open, c.close, c.high)
+      );
+      this.recordProviderTelemetry(db, 'YAHOO', {
+        requestsDelta: 1,
+        successDelta: valid.length > 0 ? 1 : 0,
+        responseMs: Date.now() - startedAt,
+        lastVerifiedCandle: valid.length > 0 ? valid[valid.length - 1].sessionDate : undefined,
+        lastError: null,
+      });
+      return valid;
+    } catch (err) {
+      this.recordV7YahooErrorTelemetry(db, err, 'V7 benchmark fetch error');
+      throw err;
+    }
+  }
+
+  private recordV7YahooErrorTelemetry(db: DatabaseSync, err: unknown, fallbackMsg: string): void {
+    const msg = err instanceof Error ? err.message : fallbackMsg;
+    if (err instanceof ProviderError && (err.code === 'HTTP_429' || err.code === 'RATE_LIMITED')) {
+      const retrySec = err.retryAfterSeconds ?? 120;
+      this.recordProviderTelemetry(db, 'YAHOO', {
+        requestsDelta: 1,
+        failedDelta: 1,
+        rateLimitDelta: 1,
+        cooldownUntil: new Date(Date.now() + retrySec * 1000).toISOString(),
+        lastError: msg,
+      });
+    } else if (err instanceof ProviderError && err.code === 'AUTHENTICATION_FAILED') {
+      this.recordProviderTelemetry(db, 'YAHOO', {
+        requestsDelta: 1,
+        failedDelta: 1,
+        authDisabled: true,
+        authDisabledReason: msg,
+        lastError: msg,
+      });
+    } else {
+      this.recordProviderTelemetry(db, 'YAHOO', {
+        requestsDelta: 1,
+        failedDelta: 1,
+        lastError: msg,
+      });
+    }
+  }
 }
 
 export const providerManager = new ProviderManager();

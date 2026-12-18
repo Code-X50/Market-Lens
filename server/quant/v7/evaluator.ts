@@ -85,6 +85,7 @@ export interface EvaluateV7SymbolInput {
   benchmarkSymbol?: string;
   existingPlan?: V7SetupPlan | null;
   existingPlansHistory?: V7SetupPlan[];
+  existingEvents?: V7ImmutableEvent[];
   existingPosition?: (V6ResearchPosition & {
     isSimulation?: boolean;
     trailingStopEffectiveAt?: string | null;
@@ -126,7 +127,7 @@ const NSE_30M_SLOTS_IST: ReadonlyArray<{ start: string; end: string; dur: number
   { start: '15:15', end: '15:30', dur: 15 },
 ];
 
-const STATUS_PRECEDENCE: Record<V7Status, number> = {
+export const STATUS_PRECEDENCE: Record<V7Status, number> = {
   POSITION_EXIT_ALERT: 1,
   EARLY_ENTRY: 2,
   PREPARING: 3,
@@ -293,12 +294,14 @@ export interface PreDecisionRiskInput {
   priorCompletedDailyEma21: number | null;
   params: V7SetupParams;
   enforceTriggerCeilings?: boolean;
+  enforceMinRoomLeft?: boolean;
 }
 
 /**
  * Pure pre-state risk validation & ceiling calculation.
  * Compares reward/risk BEFORE rounding, enforces finite S < E < R, maxRiskPct,
  * 0.5 refATR above trigger, and 2.0 refATR above prior completed daily EMA21.
+ * Fails closed when required reference data is missing under trigger ceilings.
  * NEVER moves the stop closer to make risk pass.
  */
 export function computePreDecisionRisk(input: PreDecisionRiskInput): {
@@ -315,6 +318,7 @@ export function computePreDecisionRisk(input: PreDecisionRiskInput): {
     priorCompletedDailyEma21: priorEma21,
     params,
     enforceTriggerCeilings = true,
+    enforceMinRoomLeft = enforceTriggerCeilings,
   } = input;
 
   const tick = params.nseTickSize > 0 ? params.nseTickSize : 0.05;
@@ -348,6 +352,8 @@ export function computePreDecisionRisk(input: PreDecisionRiskInput): {
         maxAllowedEntryPrice: null,
         atrAboveTrigger: null,
         atrAboveEma21: null,
+        priorCompletedDailyEma21:
+          priorEma21 !== null && Number.isFinite(priorEma21) ? Number(priorEma21.toFixed(4)) : null,
         riskValid: false,
         riskNotes: rejectionReasons,
       },
@@ -419,11 +425,20 @@ export function computePreDecisionRisk(input: PreDecisionRiskInput): {
       `Risk ${riskPctRaw.toFixed(2)}% exceeds configured maximum ${params.maxRiskPct.toFixed(2)}%.`
     );
   }
+  if (enforceMinRoomLeft && roomPctRaw < params.triggerMinRoomLeftPct - 1e-9) {
+    rejectionReasons.push(
+      `Remaining room to resistance (${roomPctRaw.toFixed(2)}%) is below minimum ${params.triggerMinRoomLeftPct.toFixed(2)}%.`
+    );
+  }
   if (enforceTriggerCeilings) {
-    if (roomPctRaw < params.triggerMinRoomLeftPct - 1e-9) {
-      rejectionReasons.push(
-        `Remaining room to resistance (${roomPctRaw.toFixed(2)}%) is below minimum ${params.triggerMinRoomLeftPct.toFixed(2)}%.`
-      );
+    if (trigger === null || !Number.isFinite(trigger) || trigger <= 0) {
+      rejectionReasons.push('Missing or invalid trigger level — failing closed on entry ceiling check.');
+    }
+    if (refAtr === null || !Number.isFinite(refAtr) || refAtr <= 0) {
+      rejectionReasons.push('Missing or invalid reference ATR — failing closed on entry ceiling check.');
+    }
+    if (priorEma21 === null || !Number.isFinite(priorEma21) || priorEma21 <= 0) {
+      rejectionReasons.push('Missing or invalid prior completed daily EMA21 — failing closed on entry ceiling check.');
     }
     if (
       trigger !== null &&
@@ -463,6 +478,8 @@ export function computePreDecisionRisk(input: PreDecisionRiskInput): {
       maxAllowedEntryPrice,
       atrAboveTrigger: atrAboveTrigger !== null ? Number(atrAboveTrigger.toFixed(3)) : null,
       atrAboveEma21: atrAboveEma21 !== null ? Number(atrAboveEma21.toFixed(3)) : null,
+      priorCompletedDailyEma21:
+        priorEma21 !== null && Number.isFinite(priorEma21) ? Number(priorEma21.toFixed(4)) : null,
       riskValid,
       riskNotes: rejectionReasons,
     },
@@ -500,6 +517,13 @@ export function revalidateEntryAtDelivery(args: {
   if (!evaluation.activePlan || evaluation.activePlan.status !== 'TRIGGERED') {
     reasons.push('No live TRIGGERED setup plan attached.');
   } else {
+    if (evaluation.activePlan.watchOnlyIncomplete) {
+      reasons.push('Setup plan is watch-only incomplete (daily placeholder trigger).');
+    }
+    const armingMs = evaluation.activePlan.armingTime ? Date.parse(evaluation.activePlan.armingTime) : NaN;
+    if (!Number.isFinite(armingMs)) {
+      reasons.push('Setup plan lacks a valid armingTime.');
+    }
     const ist = getIstNowAt(now);
     if (ist.date > evaluation.activePlan.expiresAfterSession) {
       reasons.push('Setup plan expired before delivery.');
@@ -539,7 +563,7 @@ export function revalidateEntryAtDelivery(args: {
           invalidationLevel: evaluation.activePlan.invalidationLevel,
           mainResistance: evaluation.activePlan.mainPivot,
           referenceAtr: evaluation.activePlan.referenceAtr ?? null,
-          priorCompletedDailyEma21: null,
+          priorCompletedDailyEma21: evaluation.risk.priorCompletedDailyEma21 ?? null,
           params,
           enforceTriggerCeilings: true,
         });
@@ -1273,6 +1297,54 @@ export function evaluateV7Symbol(input: EvaluateV7SymbolInput): V7SymbolEvaluati
     .filter((z) => z.zoneType === 'RESISTANCE' && z.brokenOut && z.confirmationTimestamp <= nowIso)
     .sort((a, b) => b.confirmationTimestamp.localeCompare(a.confirmationTimestamp))[0];
 
+  const breakoutPivotEstimate =
+    vcpPivotRaw ??
+    oatPivotRaw ??
+    brokenResistanceZone?.priceLevel ??
+    (daily.length >= 2
+      ? Math.max(...daily.slice(Math.max(0, lastDIdx - 15), lastDIdx).map((c) => c.high))
+      : null);
+
+  const priorFreshBreakoutEvent = (input.existingEvents ?? [])
+    .filter((e) => e.eventType === 'FRESH_BREAKOUT' && e.symbol.toUpperCase() === symbol)
+    .sort((a, b) => b.eventTime.localeCompare(a.eventTime))[0] ?? null;
+
+  const matchingPriorBreakoutEvent = priorFreshBreakoutEvent
+    ? (input.existingEvents ?? []).find(
+        (e) =>
+          e.eventType === 'FRESH_BREAKOUT' &&
+          e.symbol.toUpperCase() === symbol &&
+          e.sessionDate === last1dDate &&
+          (breakoutPivotEstimate === null ||
+            typeof e.details?.pivot !== 'number' ||
+            Math.abs(Number(e.details.pivot) - breakoutPivotEstimate) <= Math.max(tick * 2, breakoutPivotEstimate * 0.005))
+      ) ?? null
+    : null;
+
+  const intradayBarsOnBreakoutSession = intraday30m.filter((c) => c.sessionDate === last1dDate);
+  let derivedBreakoutBar: MarketCandle | null = null;
+  if (isFreshBreakoutToday && intradayBarsOnBreakoutSession.length > 0) {
+    if (breakoutPivotEstimate !== null) {
+      derivedBreakoutBar =
+        intradayBarsOnBreakoutSession.find((c) => tickGt(c.close, breakoutPivotEstimate)) ??
+        intradayBarsOnBreakoutSession.find((c) => tickGt(c.high, breakoutPivotEstimate)) ??
+        intradayBarsOnBreakoutSession[intradayBarsOnBreakoutSession.length - 1];
+    } else {
+      derivedBreakoutBar = intradayBarsOnBreakoutSession[intradayBarsOnBreakoutSession.length - 1];
+    }
+  }
+
+  const originalBreakoutTime: string | null = isFreshBreakoutToday
+    ? matchingPriorBreakoutEvent?.eventTime ??
+      (derivedBreakoutBar ? derivedBreakoutBar.candleEnd ?? derivedBreakoutBar.candleStart : null)
+    : priorFreshBreakoutEvent?.eventTime ?? null;
+
+  const originalBreakoutMs = originalBreakoutTime ? Date.parse(originalBreakoutTime) : NaN;
+  const hasLaterCompleted30mAfterBreakout =
+    Number.isFinite(originalBreakoutMs) &&
+    latest30m !== null &&
+    getCandleEndMs(latest30m) > originalBreakoutMs;
+
   const isFailedBreakout =
     brokenResistanceZone !== undefined &&
     !isFreshBreakoutToday &&
@@ -1282,7 +1354,8 @@ export function evaluateV7Symbol(input: EvaluateV7SymbolInput): V7SymbolEvaluati
 
   const breakoutTimeUnverified =
     isFreshBreakoutToday &&
-    (!eligibility.triggerEligible || intraday30m.every((c) => c.sessionDate !== last1dDate));
+    !Number.isFinite(originalBreakoutMs) &&
+    (!eligibility.triggerEligible || intradayBarsOnBreakoutSession.length === 0);
 
   // 10. Manage Existing Setup Plan Chronologically (single deterministic decision BEFORE state change)
   let activePlan: V7SetupPlan | null = input.existingPlan ? { ...input.existingPlan } : null;
@@ -1375,7 +1448,15 @@ export function evaluateV7Symbol(input: EvaluateV7SymbolInput): V7SymbolEvaluati
         signalTimestamp = postHitPivot.candleEnd ?? postHitPivot.candleStart;
         nextActionText = `Reached main resistance ₹${activePlan.mainPivot.toFixed(2)} after earlier trigger.`;
       } else if (latest30m && trigStart && latest30m.candleStart === trigStart) {
-        // Exact same candle rerun — remain EARLY_ENTRY with identical dedupeKey (idempotent in DB)
+        // Exact same candle rerun — verify arming invariants & risk before remaining EARLY_ENTRY
+        const armingMsRerun = activePlan.armingTime ? Date.parse(activePlan.armingTime) : NaN;
+        const trigStartMs = Date.parse(trigStart);
+        const armingValidForRerun =
+          !activePlan.watchOnlyIncomplete &&
+          Number.isFinite(armingMsRerun) &&
+          Number.isFinite(trigStartMs) &&
+          trigStartMs >= armingMsRerun;
+
         const rerunRisk = computePreDecisionRisk({
           candidatePrice: activePlan.triggeredPrice ?? latest30m.close,
           triggerLevel: activePlan.nextTriggerLevel,
@@ -1387,34 +1468,46 @@ export function evaluateV7Symbol(input: EvaluateV7SymbolInput): V7SymbolEvaluati
           enforceTriggerCeilings: true,
         });
         evaluatedRiskResult = rerunRisk;
-        status = 'EARLY_ENTRY';
-        setupType = activePlan.setupType;
-        setupLabel =
-          activePlan.setupType === 'TIGHT_BASE'
-            ? 'Tight base early reversal'
-            : activePlan.setupType === 'RETEST'
-              ? 'Breakout retest entry'
-              : 'Pullback early reversal';
-        triggerLabel = 'MarketLens early entry';
-        signalTimestamp = activePlan.triggeredAt;
-        nextActionText = `30M close ₹${(activePlan.triggeredPrice ?? latest30m.close).toFixed(2)} cleared trigger ₹${activePlan.nextTriggerLevel.toFixed(2)} (idempotent rerun).`;
-        if (!isCached && !isHydration && !isReplay && eligibility.triggerEligible && rerunRisk.riskValid) {
-          alertCandidates.push({
-            dedupeKey: `EARLY:${recipient}:${instrumentId}:${activePlan.id}:EARLY_ENTRY_TRIGGERED`,
-            recipient,
-            instrumentId,
-            setupId: activePlan.id,
-            transitionType: 'EARLY_ENTRY_TRIGGERED',
-            symbol,
-            alertType: 'MARKETLENS_EARLY_ENTRY',
-            title: `${symbol} — MarketLens early entry`,
-            message: nextActionText,
-            eventTime: activePlan.triggeredAt ?? nowIso,
-            price: activePlan.triggeredPrice ?? latest30m.close,
-            triggerPrice: activePlan.nextTriggerLevel,
-            resistancePrice: activePlan.mainPivot,
-            invalidationPrice: activePlan.invalidationLevel,
-          });
+
+        if (!armingValidForRerun || !rerunRisk.riskValid || !eligibility.triggerEligible) {
+          status = 'NEUTRAL';
+          setupType = activePlan.setupType;
+          setupLabel = 'Entry blocked on rerun';
+          triggerLabel = null;
+          nextActionText = !armingValidForRerun
+            ? 'Blocked: setup lacks valid prior armingTime or was watch-only incomplete.'
+            : rerunRisk.rejectionReasons[0] ?? 'Blocked: trigger eligibility or risk validation failed.';
+          blockers.push(nextActionText);
+        } else {
+          status = 'EARLY_ENTRY';
+          setupType = activePlan.setupType;
+          setupLabel =
+            activePlan.setupType === 'TIGHT_BASE'
+              ? 'Tight base early reversal'
+              : activePlan.setupType === 'RETEST'
+                ? 'Breakout retest entry'
+                : 'Pullback early reversal';
+          triggerLabel = 'MarketLens early entry';
+          signalTimestamp = activePlan.triggeredAt;
+          nextActionText = `30M close ₹${(activePlan.triggeredPrice ?? latest30m.close).toFixed(2)} cleared trigger ₹${activePlan.nextTriggerLevel.toFixed(2)} (idempotent rerun).`;
+          if (!isCached && !isHydration && !isReplay) {
+            alertCandidates.push({
+              dedupeKey: `EARLY:${recipient}:${instrumentId}:${activePlan.id}:EARLY_ENTRY_TRIGGERED`,
+              recipient,
+              instrumentId,
+              setupId: activePlan.id,
+              transitionType: 'EARLY_ENTRY_TRIGGERED',
+              symbol,
+              alertType: 'MARKETLENS_EARLY_ENTRY',
+              title: `${symbol} — MarketLens early entry`,
+              message: nextActionText,
+              eventTime: activePlan.triggeredAt ?? nowIso,
+              price: activePlan.triggeredPrice ?? latest30m.close,
+              triggerPrice: activePlan.nextTriggerLevel,
+              resistancePrice: activePlan.mainPivot,
+              invalidationPrice: activePlan.invalidationLevel,
+            });
+          }
         }
       } else {
         // Subsequent bar after trigger -> "Triggered earlier", zero new entry alerts
@@ -1427,29 +1520,61 @@ export function evaluateV7Symbol(input: EvaluateV7SymbolInput): V7SymbolEvaluati
         reasons.push(nextActionText);
       }
     } else if (activePlan.status === 'ACTIVE') {
-      // Process EVERY completed 30M bar starting at or after plan creation in ascending order
+      // V7.2 Arming invariant: reject entry if watchOnlyIncomplete=true or armingTime is absent/invalid.
+      // Never guess armingTime from createdAt. If watchOnlyIncomplete and adequate 30M bars have now
+      // arrived, re-arm ONCE using the last 3 completed 30M bars and record armingTime = nowIso
+      // (so no already-elapsed bar can trigger an entry on the arming scan).
+      const initialWatchOnly = Boolean(activePlan.watchOnlyIncomplete);
+      const rawArmingMs = activePlan.armingTime ? Date.parse(activePlan.armingTime) : NaN;
+      let armingMs =
+        Number.isFinite(rawArmingMs) && Number.isFinite(planCreatedMs)
+          ? Math.max(rawArmingMs, planCreatedMs)
+          : rawArmingMs;
+      let canEvaluateCrossing =
+        !initialWatchOnly &&
+        Number.isFinite(rawArmingMs) &&
+        (!Number.isFinite(planCreatedMs) || rawArmingMs >= planCreatedMs);
+
+      if (initialWatchOnly) {
+        blockers.push(
+          'Plan was created as watch-only incomplete (daily placeholder trigger); entry suppressed until validly armed on completed 30M bars.'
+        );
+      } else if (!Number.isFinite(rawArmingMs)) {
+        blockers.push(
+          'Setup plan is missing a valid armingTime — early entry suppressed (no guessed arming timestamps).'
+        );
+      } else if (Number.isFinite(planCreatedMs) && rawArmingMs < planCreatedMs) {
+        blockers.push(
+          'Setup plan armingTime precedes createdAt — early entry suppressed.'
+        );
+      }
+
+      // Walk cutoff for structural lifecycle checks (expiry, invalidation, resistance touch)
+      const walkStartMs = Number.isFinite(armingMs) && !initialWatchOnly ? armingMs : planCreatedMs;
+
+      // Process EVERY completed 30M bar in ascending chronological order
       const candidateBars = intraday30m.filter((b) => {
         const bStart = Date.parse(b.candleStart);
         const bEnd = getCandleEndMs(b);
         return (
-          Number.isFinite(planCreatedMs) &&
-          bStart >= planCreatedMs &&
+          Number.isFinite(walkStartMs) &&
+          bStart >= walkStartMs &&
           bEnd > bStart &&
           bEnd <= nowMs
         );
       });
 
-      // Detect missing intervening 30M slots between plan creation and latest bar
+      // Detect missing intervening 30M slots between arming time and latest bar
       let hasMissingInterveningSlots = false;
-      if (latest30m && Number.isFinite(planCreatedMs)) {
+      if (canEvaluateCrossing && latest30m && Number.isFinite(armingMs)) {
         const latestEndMs = getCandleEndMs(latest30m);
-        const expectedStarts = listExpectedNse30mSlotStarts(planCreatedMs, latestEndMs);
+        const expectedStarts = listExpectedNse30mSlotStarts(armingMs, latestEndMs);
         const presentStarts = new Set(candidateBars.map((b) => b.candleStart));
         const missingStarts = expectedStarts.filter((s) => !presentStarts.has(s));
         if (missingStarts.length > 0) {
           hasMissingInterveningSlots = true;
           blockers.push(
-            `Missed ${missingStarts.length} intervening 30M slot(s) since plan creation (${missingStarts[0]}). Recover missing bars before claiming first crossing.`
+            `Missed ${missingStarts.length} intervening 30M slot(s) since plan arming (${missingStarts[0]}). Recover missing bars before claiming first crossing.`
           );
         }
       }
@@ -1604,6 +1729,12 @@ export function evaluateV7Symbol(input: EvaluateV7SymbolInput): V7SymbolEvaluati
             : daily.length > 0
               ? daily[daily.length - 1].close
               : null;
+
+        // Only allow a crossing when plan is validly armed AND bar starts at or after armingTime!
+        const barStartMs = Date.parse(bar.candleStart);
+        if (!canEvaluateCrossing || !Number.isFinite(barStartMs) || barStartMs < armingMs) {
+          continue;
+        }
 
         // First crossing check: prevClose <= trigger AND bar.close > trigger (strictly greater, tick-aware)
         if (!activePlan.firstCrossingOutcome && prevCompletedClose !== null) {
@@ -1814,58 +1945,176 @@ export function evaluateV7Symbol(input: EvaluateV7SymbolInput): V7SymbolEvaluati
           }
         }
         if (activePlan.status === 'ACTIVE') {
-          // Keep active frozen plan intact without moving pivot or resetting expiry!
-          status = 'PREPARING';
-          setupType = activePlan.setupType;
-          setupLabel =
-            activePlan.setupType === 'TIGHT_BASE'
-              ? 'Tight base'
-              : activePlan.setupType === 'RETEST'
-                ? 'Breakout retest watch'
-                : 'Pullback watch';
-          signalTimestamp = activePlan.createdAt;
-          nextActionText = eligibility.watchOnlyMissingIntraday
-            ? `WATCH ONLY (intraday 2H/30M missing) — awaiting 30M trigger > ₹${activePlan.nextTriggerLevel.toFixed(2)}`
-            : `30M bullish close > ₹${activePlan.nextTriggerLevel.toFixed(2)} (below ₹${activePlan.mainPivot.toFixed(2)} resistance)${!ce2hBullish && params.require2hCeBullishForTrigger ? ' + 2H CE bullish' : ''}`;
+          // If plan was watch-only incomplete and adequate 30M history has returned, freeze 30M trigger & armingTime ONCE
+          if (initialWatchOnly && intraday30m.length >= 3 && eligibility.triggerEligible) {
+            const rearmedTrigger = roundUpToTick(
+              Math.max(...intraday30m.slice(-3).map((c) => c.high)),
+              tick
+            );
+            if (
+              tickGt(rearmedTrigger, activePlan.invalidationLevel) &&
+              tickGt(activePlan.mainPivot, rearmedTrigger)
+            ) {
+              activePlan.nextTriggerLevel = rearmedTrigger;
+              activePlan.watchOnlyIncomplete = false;
+              activePlan.armingTime = nowIso;
+              armingMs = nowMs;
+              canEvaluateCrossing = false; // Cannot trigger on the bar it just armed
+              reasons.push(
+                `Adequate 30M history returned — froze 3-bar 30M trigger at ₹${rearmedTrigger.toFixed(2)} and recorded armingTime ${nowIso}.`
+              );
+            }
+          }
+
+          // V7.2 Stage 2: Recheck saved ACTIVE plans at the lowest valid tick strictly above trigger!
+          // Structural risk failures are excluded from actionable Preparing while preserving plan history.
+          const lowestStrictCrossingPrice = roundUpToTick(activePlan.nextTriggerLevel + tick, tick);
+          const planWatchRisk = computePreDecisionRisk({
+            candidatePrice: lowestStrictCrossingPrice,
+            triggerLevel: activePlan.nextTriggerLevel,
+            invalidationLevel: activePlan.invalidationLevel,
+            mainResistance: activePlan.mainPivot,
+            referenceAtr: planRefAtr,
+            priorCompletedDailyEma21,
+            params,
+            enforceTriggerCeilings: false,
+            enforceMinRoomLeft: true,
+          });
+          evaluatedRiskResult = planWatchRisk;
+
+          if (!planWatchRisk.riskValid) {
+            // Exclude from actionable Preparing; show clear structural risk blocker; suppress entry; preserve plan history!
+            status = 'NEUTRAL';
+            setupType = activePlan.setupType;
+            setupLabel = 'Risk blocked (excluded from Preparing)';
+            signalTimestamp = activePlan.createdAt;
+            const firstRiskReason =
+              planWatchRisk.rejectionReasons[0] ?? 'Plan failed structural risk check at lowest valid tick above trigger.';
+            nextActionText = `Excluded from Preparing: ${firstRiskReason}`;
+            blockers.push(...planWatchRisk.rejectionReasons);
+            reasons.push(
+              `Saved plan (${activePlan.id}) failed risk recheck at ₹${lowestStrictCrossingPrice.toFixed(2)} (trigger ₹${activePlan.nextTriggerLevel.toFixed(2)} + tick): ${planWatchRisk.rejectionReasons.join(' ')}`
+            );
+          } else {
+            // Keep active frozen plan intact without moving pivot or resetting expiry!
+            status = 'PREPARING';
+            setupType = activePlan.setupType;
+            setupLabel =
+              activePlan.setupType === 'TIGHT_BASE'
+                ? 'Tight base'
+                : activePlan.setupType === 'RETEST'
+                  ? 'Breakout retest watch'
+                  : 'Pullback watch';
+            signalTimestamp = activePlan.createdAt;
+            nextActionText =
+              activePlan.watchOnlyIncomplete || eligibility.watchOnlyMissingIntraday
+                ? `WATCH ONLY (intraday 2H/30M missing) — awaiting 30M arming (estimate ₹${activePlan.nextTriggerLevel.toFixed(2)})`
+                : `30M bullish close > ₹${activePlan.nextTriggerLevel.toFixed(2)} (below ₹${activePlan.mainPivot.toFixed(2)} resistance)${!ce2hBullish && params.require2hCeBullishForTrigger ? ' + 2H CE bullish' : ''}`;
+          }
         }
       }
     }
   }
 
   // 11. If not already resolved by an existing plan, classify current state & evaluate new V7.1 setups
-  if (status === 'NEUTRAL') {
+  if (status === 'NEUTRAL' && (!activePlan || activePlan.status !== 'ACTIVE')) {
     if (isFreshBreakoutToday) {
-      status = breakoutTimeUnverified ? 'BREAKOUT_TIME_UNVERIFIED' : 'FRESH_BREAKOUT';
-      setupType = 'BREAKOUT';
-      setupLabel = breakoutTimeUnverified ? 'Breakout (intraday time unverified)' : 'Fresh breakout';
-      signalTimestamp = price.displayPriceTimestamp;
-      nextActionText = breakoutTimeUnverified
-        ? 'Daily breakout detected; 30M session bars unavailable to verify exact trigger slot.'
-        : 'Breakout already occurred; watch for low-volume retest of broken pivot.';
-      reasons.push(nextActionText);
+      if (breakoutTimeUnverified) {
+        status = 'BREAKOUT_TIME_UNVERIFIED';
+        setupType = 'BREAKOUT';
+        setupLabel = 'Breakout (intraday time unverified)';
+        signalTimestamp = null;
+        nextActionText = 'Daily breakout detected; 30M session bars unavailable to verify exact breakout slot.';
+        reasons.push(nextActionText);
+      } else if (hasLaterCompleted30mAfterBreakout && originalBreakoutTime) {
+        // Later completed 30M bar exists after the original breakout bar -> NOT a fresh breakout!
+        // Retain immutable original breakout timestamp so signal age never resets to "2m ago".
+        const brokenPivotLevel = breakoutPivotEstimate ?? brokenResistanceZone?.priceLevel ?? null;
+        signalTimestamp = originalBreakoutTime;
+        if (
+          brokenPivotLevel !== null &&
+          refAtr14 > 0 &&
+          currentPrice < brokenPivotLevel - refAtr14 * 0.25
+        ) {
+          status = 'FAILED_BREAKOUT';
+          setupType = 'NONE';
+          setupLabel = 'Failed breakout';
+          nextActionText = `Closed back below prior broken pivot ₹${brokenPivotLevel.toFixed(2)} (original breakout ${originalBreakoutTime}).`;
+        } else if (
+          (recent2hRetest && recent2hRetest.confirmationTimestamp >= originalBreakoutTime) ||
+          (brokenPivotLevel !== null &&
+            refAtr14 > 0 &&
+            Math.abs(currentPrice - brokenPivotLevel) <= params.retestMaxAtrFromPivot * refAtr14)
+        ) {
+          status = 'BREAKOUT_RETEST';
+          setupType = 'RETEST';
+          setupLabel = 'Breakout retest';
+          nextActionText = `Retesting broken pivot near ₹${(brokenPivotLevel ?? currentPrice).toFixed(2)} (original breakout ${originalBreakoutTime}).`;
+        } else if (oatEma50ExtPct > params.maxEma50ExtensionPct || oatPhase === 'EXTENDED') {
+          status = 'EXTENDED';
+          setupType = 'NONE';
+          setupLabel = 'Extended post-breakout';
+          nextActionText = `Extended ${oatEma50ExtPct.toFixed(1)}% above EMA50 after breakout at ${originalBreakoutTime}.`;
+        } else {
+          status = 'POST_BREAKOUT';
+          setupType = 'NONE';
+          setupLabel = 'Post-breakout';
+          nextActionText = `Breakout occurred on ${originalBreakoutTime}; monitoring follow-through or retest.`;
+        }
+        reasons.push(nextActionText);
+      } else {
+        // First confirmed breakout bar: emit immutable FRESH_BREAKOUT event keyed by instrument + session + pivot
+        status = 'FRESH_BREAKOUT';
+        setupType = 'BREAKOUT';
+        setupLabel = 'Fresh breakout';
+        const verifiedTime = originalBreakoutTime ?? price.displayPriceTimestamp;
+        signalTimestamp = verifiedTime;
+        nextActionText = 'Breakout just confirmed on this bar; watch for low-volume retest of broken pivot.';
+        reasons.push(nextActionText);
+        if (verifiedTime) {
+          const pivotKeyTag = breakoutPivotEstimate !== null ? breakoutPivotEstimate.toFixed(2) : 'DAILY';
+          events.push({
+            eventKey: `BREAKOUT:${instrumentId}:${last1dDate}:${pivotKeyTag}`,
+            symbol,
+            eventType: 'FRESH_BREAKOUT',
+            eventTime: verifiedTime,
+            sessionDate: last1dDate,
+            candleTimestamp: derivedBreakoutBar?.candleStart ?? null,
+            price: derivedBreakoutBar?.close ?? currentPrice,
+            summary: `Fresh breakout confirmed above ₹${pivotKeyTag} at ${verifiedTime}.`,
+            details: {
+              pivot: breakoutPivotEstimate,
+              breakoutSessionDate: last1dDate,
+              source: oatBreakoutEvent ? 'OAT' : vcpBreakoutNow ? 'VCP' : 'LUXALGO_2H',
+            },
+          });
+        }
+      }
     } else if (isFailedBreakout) {
       status = 'FAILED_BREAKOUT';
       setupType = 'NONE';
       setupLabel = 'Failed breakout';
-      signalTimestamp = price.displayPriceTimestamp;
+      signalTimestamp = originalBreakoutTime ?? price.displayPriceTimestamp;
       nextActionText = `Closed back below prior broken pivot ₹${brokenResistanceZone?.priceLevel.toFixed(2)}.`;
       reasons.push(nextActionText);
     } else if (recent2hRetest && recent2hRetest.confirmationTimestamp.slice(0, 10) >= last1dDate) {
       status = 'BREAKOUT_RETEST';
       setupType = 'RETEST';
       setupLabel = 'Breakout retest';
-      signalTimestamp = recent2hRetest.confirmationTimestamp;
+      signalTimestamp = originalBreakoutTime ?? recent2hRetest.confirmationTimestamp;
       nextActionText = `Retesting prior broken resistance near ₹${recent2hRetest.priceLevel.toFixed(2)}.`;
       reasons.push(nextActionText);
     } else if (oatEma50ExtPct > params.maxEma50ExtensionPct || oatPhase === 'EXTENDED') {
       status = 'EXTENDED';
       setupLabel = 'Extended above EMA50';
+      signalTimestamp = originalBreakoutTime;
       nextActionText = `Extended ${oatEma50ExtPct.toFixed(1)}% above EMA50 (limit ${params.maxEma50ExtensionPct}%).`;
       reasons.push(nextActionText);
     } else if (isActivePersistentBreakout) {
       status = 'POST_BREAKOUT';
       setupType = 'NONE';
       setupLabel = 'Post-breakout (already active)';
+      signalTimestamp = originalBreakoutTime;
       nextActionText = vcpInBreakout
         ? `VCP v2 breakout already active from ₹${vcpPivotRaw?.toFixed(2) ?? 'prior pivot'} — not an early entry.`
         : 'OAT breakout already active — do not chase as a fresh early entry.';
@@ -1996,8 +2245,9 @@ export function evaluateV7Symbol(input: EvaluateV7SymbolInput): V7SymbolEvaluati
             return;
           }
 
+          const lowestStrictCrossingPrice = roundUpToTick(nextTriggerLevel + tick, tick);
           const riskResult = computePreDecisionRisk({
-            candidatePrice: nextTriggerLevel,
+            candidatePrice: lowestStrictCrossingPrice,
             triggerLevel: nextTriggerLevel,
             invalidationLevel,
             mainResistance: mainPivot,
@@ -2005,6 +2255,7 @@ export function evaluateV7Symbol(input: EvaluateV7SymbolInput): V7SymbolEvaluati
             priorCompletedDailyEma21: curEma21,
             params,
             enforceTriggerCeilings: false,
+            enforceMinRoomLeft: true,
           });
 
           if (riskResult.riskValid) {
@@ -2191,13 +2442,15 @@ export function evaluateV7Symbol(input: EvaluateV7SymbolInput): V7SymbolEvaluati
         : 'Hold tracked position';
   }
 
-  // 12. Finalize Risk Calculation (using observed trigger price for triggers, hypothetical trigger price for watches)
+  // 12. Finalize Risk Calculation (using observed trigger price for triggers, lowest strict tick above trigger for watches)
   const finalRiskCalc =
     evaluatedRiskResult ??
     computePreDecisionRisk({
       candidatePrice:
         activePlan?.triggeredPrice ??
-        (status === 'PREPARING' ? activePlan?.nextTriggerLevel ?? currentPrice : currentPrice),
+        (status === 'PREPARING' && activePlan
+          ? roundUpToTick(activePlan.nextTriggerLevel + tick, tick)
+          : currentPrice),
       triggerLevel: activePlan?.nextTriggerLevel ?? null,
       invalidationLevel: activePlan?.invalidationLevel ?? positionExitSignal?.trailingStop ?? null,
       mainResistance: activePlan?.mainPivot ?? pivotResolution.mainPivot,
@@ -2205,14 +2458,20 @@ export function evaluateV7Symbol(input: EvaluateV7SymbolInput): V7SymbolEvaluati
       priorCompletedDailyEma21,
       params,
       enforceTriggerCeilings: status === 'EARLY_ENTRY',
+      enforceMinRoomLeft: status === 'EARLY_ENTRY' || status === 'PREPARING',
     });
 
-  // Final defensive invariant: EARLY_ENTRY MUST NEVER exist if riskValid is false or inputs invalid
-  if (status === 'EARLY_ENTRY' && (!finalRiskCalc.riskValid || !eligibility.triggerEligible)) {
+  // Final defensive invariant: EARLY_ENTRY MUST NEVER exist if riskValid is false, inputs invalid, or arming invalid
+  const finalArmingValid =
+    activePlan !== null &&
+    !activePlan.watchOnlyIncomplete &&
+    typeof activePlan.armingTime === 'string' &&
+    Number.isFinite(Date.parse(activePlan.armingTime));
+  if (status === 'EARLY_ENTRY' && (!finalRiskCalc.riskValid || !eligibility.triggerEligible || !finalArmingValid)) {
     status = 'NEUTRAL';
     triggerLabel = null;
     alertCandidates.splice(0, alertCandidates.length);
-    blockers.push('Defensive invariant blocked EARLY_ENTRY due to invalid risk or eligibility.');
+    blockers.push('Defensive invariant blocked EARLY_ENTRY due to invalid risk, arming, or eligibility.');
   }
 
   // 13. V7.1 Early Opportunity Score (weights sum strictly to 100; rankings only, never probabilities)
@@ -2223,7 +2482,19 @@ export function evaluateV7Symbol(input: EvaluateV7SymbolInput): V7SymbolEvaluati
   const marketCtx = input.marketContext ?? null;
   const sectorCtx = input.sectorContext ?? null;
   const marketScore = marketCtx?.benchmarkAboveRisingSma50 === true ? 2.5 : 0;
-  const sectorScore = sectorCtx?.sectorOutperforming20d === true ? 2.5 : 0;
+  const hasVerifiedSectorRs =
+    sectorCtx !== null &&
+    sectorCtx.hasValidMappedIndex === true &&
+    typeof sectorCtx.sectorIndexSymbol === 'string' &&
+    sectorCtx.sectorIndexSymbol.trim().length > 0 &&
+    typeof sectorCtx.alignedSessions20d === 'number' &&
+    sectorCtx.alignedSessions20d >= 20 &&
+    typeof sectorCtx.sectorReturn20dPct === 'number' &&
+    Number.isFinite(sectorCtx.sectorReturn20dPct) &&
+    typeof sectorCtx.benchmarkReturn20dPct === 'number' &&
+    Number.isFinite(sectorCtx.benchmarkReturn20dPct) &&
+    sectorCtx.sectorOutperforming20d !== null;
+  const sectorScore = hasVerifiedSectorRs && sectorCtx!.sectorOutperforming20d === true ? 2.5 : 0;
 
   const validLocation =
     activePlan !== null ||
@@ -2339,11 +2610,10 @@ export function evaluateV7Symbol(input: EvaluateV7SymbolInput): V7SymbolEvaluati
       label: 'Sector Context',
       score: sectorScore,
       max: 2.5,
-      detail:
-        sectorCtx?.sectorOutperforming20d === null || sectorCtx === null
-          ? 'Unknown (sector index context unavailable)'
-          : sectorCtx.detail,
-      unknown: sectorCtx === null || sectorCtx.sectorOutperforming20d === null,
+      detail: !hasVerifiedSectorRs
+        ? 'Unknown (no verified mapped sector index with 20 aligned sessions)'
+        : sectorCtx!.detail,
+      unknown: !hasVerifiedSectorRs,
     },
   ];
 
@@ -2393,14 +2663,91 @@ export function evaluateV7Symbol(input: EvaluateV7SymbolInput): V7SymbolEvaluati
   };
 }
 
+/**
+ * Computes verified 20-session relative sector performance ONLY when a mapped sector index
+ * and benchmark share >= 21 aligned session dates (20-session return). Otherwise marks unknown.
+ */
+export function computeSectorContextFromSeries(args: {
+  sectorName: string | null;
+  sectorIndexSymbol: string | null;
+  sectorCandles: Array<{ sessionDate: string; close: number }>;
+  benchmarkCandles: Array<{ sessionDate: string; close: number }>;
+  asOfDate?: string | null;
+}): V7SectorContextInput {
+  const { sectorName, sectorIndexSymbol, sectorCandles, benchmarkCandles, asOfDate } = args;
+  if (!sectorName || !sectorIndexSymbol || !sectorIndexSymbol.trim()) {
+    return {
+      sectorName,
+      sectorIndexSymbol: null,
+      hasValidMappedIndex: false,
+      alignedSessions20d: 0,
+      sectorReturn20dPct: null,
+      benchmarkReturn20dPct: null,
+      sectorOutperforming20d: null,
+      sectorRelativeReturn20dPct: null,
+      asOf: asOfDate ?? null,
+      detail: 'Unknown (unmapped sector index)',
+    };
+  }
+
+  const benchMap = new Map<string, number>();
+  for (const b of benchmarkCandles) {
+    if (asOfDate && b.sessionDate > asOfDate) continue;
+    if (Number.isFinite(b.close) && b.close > 0) benchMap.set(b.sessionDate, b.close);
+  }
+  const aligned: Array<{ date: string; secClose: number; benchClose: number }> = [];
+  for (const s of sectorCandles) {
+    if (asOfDate && s.sessionDate > asOfDate) continue;
+    const bClose = benchMap.get(s.sessionDate);
+    if (bClose !== undefined && Number.isFinite(s.close) && s.close > 0) {
+      aligned.push({ date: s.sessionDate, secClose: s.close, benchClose: bClose });
+    }
+  }
+  aligned.sort((a, b) => a.date.localeCompare(b.date));
+
+  if (aligned.length < 21) {
+    return {
+      sectorName,
+      sectorIndexSymbol,
+      hasValidMappedIndex: false,
+      alignedSessions20d: Math.max(0, aligned.length - 1),
+      sectorReturn20dPct: null,
+      benchmarkReturn20dPct: null,
+      sectorOutperforming20d: null,
+      sectorRelativeReturn20dPct: null,
+      asOf: aligned.length > 0 ? aligned[aligned.length - 1].date : asOfDate ?? null,
+      detail: `Unknown (only ${Math.max(0, aligned.length - 1)}/20 aligned sessions for ${sectorIndexSymbol})`,
+    };
+  }
+
+  const latest = aligned[aligned.length - 1];
+  const prior20 = aligned[aligned.length - 21];
+  const secRet = Number((((latest.secClose - prior20.secClose) / prior20.secClose) * 100).toFixed(2));
+  const benchRet = Number((((latest.benchClose - prior20.benchClose) / prior20.benchClose) * 100).toFixed(2));
+  const rel = Number((secRet - benchRet).toFixed(2));
+
+  return {
+    sectorName,
+    sectorIndexSymbol,
+    hasValidMappedIndex: true,
+    alignedSessions20d: 20,
+    sectorReturn20dPct: secRet,
+    benchmarkReturn20dPct: benchRet,
+    sectorOutperforming20d: secRet > benchRet,
+    sectorRelativeReturn20dPct: rel,
+    asOf: latest.date,
+    detail: `${sectorIndexSymbol} ${secRet >= 0 ? '+' : ''}${secRet.toFixed(1)}% vs benchmark ${benchRet >= 0 ? '+' : ''}${benchRet.toFixed(1)}% (20 aligned sessions)`,
+  };
+}
+
 export function sortV7Evaluations(items: V7SymbolEvaluation[]): V7SymbolEvaluation[] {
   return [...items].sort((a, b) => {
     const pDiff = (STATUS_PRECEDENCE[a.status] ?? 99) - (STATUS_PRECEDENCE[b.status] ?? 99);
     if (pDiff !== 0) return pDiff;
     const scoreDiff = b.scores.earlyOpportunityScore - a.scores.earlyOpportunityScore;
-    if (Math.abs(scoreDiff) > 0.01) return scoreDiff;
+    if (scoreDiff !== 0) return scoreDiff;
     const trendDiff = b.scores.trendStrength - a.scores.trendStrength;
-    if (Math.abs(trendDiff) > 0.01) return trendDiff;
+    if (trendDiff !== 0) return trendDiff;
     return a.symbol.localeCompare(b.symbol);
   });
 }

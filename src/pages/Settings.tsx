@@ -138,6 +138,7 @@ export const Settings: React.FC<SettingsProps> = ({ selectedUniverse }) => {
       await qc.invalidateQueries({ queryKey: ['v7-coverage'] });
       await qc.invalidateQueries({ queryKey: ['v7-runs'] });
       await qc.invalidateQueries({ queryKey: ['v7-dashboard'] });
+      await qc.invalidateQueries({ queryKey: ['v7-scanner'] });
     } catch (err) {
       setStatusMsg(err instanceof Error ? err.message : 'Retry missing data failed.');
     } finally {
@@ -169,6 +170,8 @@ export const Settings: React.FC<SettingsProps> = ({ selectedUniverse }) => {
       setStatusMsg(action === 'resume' ? `Resumed durable run ${runId}.` : `Cancellation requested for ${runId}.`);
       await qc.invalidateQueries({ queryKey: ['v7-runs'] });
       await qc.invalidateQueries({ queryKey: ['v7-dashboard'] });
+      await qc.invalidateQueries({ queryKey: ['v7-scanner'] });
+      await qc.invalidateQueries({ queryKey: ['v7-coverage'] });
     } catch (err) {
       setStatusMsg(err instanceof Error ? err.message : `Failed to ${action} run.`);
     } finally {
@@ -176,16 +179,23 @@ export const Settings: React.FC<SettingsProps> = ({ selectedUniverse }) => {
     }
   };
 
-  const handleSaveParams = async (reset = false) => {
+  const handleLoadDefaultsDraft = () => {
+    if (!paramsQuery.data?.defaults) return;
+    setParamDraft({ ...paramsQuery.data.defaults });
+    setStatusMsg('Loaded V7.2 research defaults into draft — click Save Parameters to persist.');
+  };
+
+  const handleSaveParams = async () => {
+    if (!paramDraft) return;
     setSavingParams(true);
     setStatusMsg(null);
     try {
       const res = await apiFetch<V7ParametersResponse>('/api/v7/parameters', {
         method: 'PUT',
-        body: JSON.stringify(reset ? { resetToDefaults: true } : { params: paramDraft }),
+        body: JSON.stringify({ params: paramDraft }),
       });
       setParamDraft(res.current.params);
-      setStatusMsg(reset ? 'Reset V7.1 parameters to research defaults.' : 'Saved V7.1 parameters.');
+      setStatusMsg('Saved V7.2 setup parameters.');
       await qc.invalidateQueries({ queryKey: ['v7-parameters'] });
     } catch (err) {
       setStatusMsg(err instanceof Error ? err.message : 'Failed to save parameters.');
@@ -279,9 +289,25 @@ export const Settings: React.FC<SettingsProps> = ({ selectedUniverse }) => {
               <span className="text-slate-200">v{storage?.schemaVersion ?? '—'}</span>
             </div>
             <div className="flex justify-between">
-              <span className="font-sans text-slate-400">Persistence Verified</span>
-              <span className={storage?.persistenceVerified ? 'text-emerald-300' : 'text-amber-300'}>
-                {storage?.persistenceVerified ? 'YES' : 'UNVERIFIED'}
+              <span className="font-sans text-slate-400">Connected</span>
+              <span className={storage?.connected ? 'text-emerald-300' : 'text-rose-300'}>
+                {storage?.connected ? 'CONNECTED' : 'DISCONNECTED'}
+              </span>
+            </div>
+            <div className="flex justify-between">
+              <span className="font-sans text-slate-400">Restart Tested</span>
+              <span className={storage?.restartTested ? 'text-emerald-300' : 'text-amber-300'}>
+                {storage?.restartTested ? 'RESTART VERIFIED' : 'NOT YET TESTED'}
+              </span>
+            </div>
+            <div className="flex justify-between">
+              <span className="font-sans text-slate-400">Durable Storage</span>
+              <span
+                className={
+                  storage?.durableStorageVerified ? 'text-emerald-300' : 'text-amber-300'
+                }
+              >
+                {storage?.durableStorageVerified ? 'DURABLE VERIFIED' : 'UNVERIFIED'}
               </span>
             </div>
             <div className="flex justify-between">
@@ -292,8 +318,10 @@ export const Settings: React.FC<SettingsProps> = ({ selectedUniverse }) => {
             </div>
             <div className="flex justify-between">
               <span className="font-sans text-slate-400">PostgreSQL Target</span>
-              <span className="text-slate-300 truncate max-w-[220px]">
-                {storage?.postgresUrlRedacted ?? 'Not configured (SQLite active)'}
+              <span className="text-slate-300 truncate max-w-[240px]">
+                {storage?.postgresUrlRedacted
+                  ? `${storage.postgresUrlRedacted} (SQLite active)`
+                  : 'Not configured (SQLite active · PG runtime fail-closed)'}
               </span>
             </div>
           </div>
@@ -331,10 +359,28 @@ export const Settings: React.FC<SettingsProps> = ({ selectedUniverse }) => {
 
           {audit?.lastSnapshot ? (
             <div className="rounded border border-slate-800 bg-[#121929] p-3 text-xs font-mono space-y-1.5">
+              <div className="flex justify-between items-center gap-2">
+                <span className="font-sans text-slate-400">Verification Status</span>
+                <span
+                  className={`px-2 py-0.5 rounded border text-[10px] ${
+                    audit.isVerifiedOfficialImport
+                      ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/40'
+                      : audit.snapshotKind === 'FROZEN_RUNTIME'
+                        ? 'bg-amber-500/15 text-amber-300 border-amber-500/40'
+                        : 'bg-rose-500/15 text-rose-300 border-rose-500/40'
+                  }`}
+                >
+                  {audit.isVerifiedOfficialImport
+                    ? 'OFFICIAL VERIFIED (PROMOTED)'
+                    : audit.snapshotKind === 'FROZEN_RUNTIME'
+                      ? 'UNVERIFIED RUNTIME COPY (FROZEN_RUNTIME)'
+                      : audit.lastSnapshot.validationStatus}
+                </span>
+              </div>
               <div className="flex justify-between">
-                <span className="font-sans text-slate-400">Latest Snapshot Status</span>
+                <span className="font-sans text-slate-400">Latest Snapshot Source</span>
                 <span className="text-slate-100">
-                  {audit.lastSnapshot.validationStatus} · {audit.lastSnapshot.source}
+                  {audit.lastSnapshot.source} ({audit.lastSnapshot.effectiveDate ?? '—'})
                 </span>
               </div>
               <div className="flex justify-between">
@@ -350,18 +396,21 @@ export const Settings: React.FC<SettingsProps> = ({ selectedUniverse }) => {
                   {audit.lastSnapshot.renamedCount} / {audit.lastSnapshot.suspendedCount}
                 </span>
               </div>
-              {audit.lastSnapshot.validationNotes && (
+              {(audit.verificationNotice || audit.lastSnapshot.validationNotes) && (
                 <div className="text-[11px] text-amber-300 font-sans pt-1">
-                  Notes: {audit.lastSnapshot.validationNotes}
+                  {audit.verificationNotice ?? audit.lastSnapshot.validationNotes}
                 </div>
               )}
             </div>
           ) : (
             <div className="rounded border border-slate-800 bg-[#121929] p-3 text-xs text-slate-300 space-y-1">
               <div>
-                Active official members: <span className="font-mono text-emerald-300">{audit?.activeMembershipCount ?? 0}</span>
+                Active members: <span className="font-mono text-emerald-300">{audit?.activeMembershipCount ?? 0}</span>
                 {audit?.meta?.source ? ` · Source: ${audit.meta.source}` : ''}
               </div>
+              {audit?.verificationNotice && (
+                <div className="text-[11px] text-amber-300">{audit.verificationNotice}</div>
+              )}
               {audit?.meta?.lastVerifiedAt && (
                 <div className="text-[11px] text-slate-400">
                   Last verified: {formatIstShort(audit.meta.lastVerifiedAt)}
@@ -679,21 +728,21 @@ export const Settings: React.FC<SettingsProps> = ({ selectedUniverse }) => {
         </section>
       </div>
 
-      {/* 5. V7.1 Setup Parameters */}
+      {/* 5. V7.2 Setup Parameters (Active Controls Only; Defaults loads draft until Save) */}
       {paramDraft && (
         <section className="rounded-lg border border-slate-800 bg-[#0F1522] p-4 space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div>
-              <h2 className="text-sm font-semibold text-slate-100">V7.1 Setup &amp; Risk Parameters</h2>
+              <h2 className="text-sm font-semibold text-slate-100">V7.2 Setup &amp; Risk Parameters</h2>
               <p className="text-xs text-slate-400">
-                Tune decision thresholds cleanly without altering the six preserved source indicators. Highlighted fields differ from V7.1 defaults.
+                Every control directly governs V7 decision rules without altering the six preserved source indicators. Highlighted fields differ from research defaults.
               </p>
             </div>
             <div className="flex items-center gap-2">
               <button
                 type="button"
-                disabled={savingParams}
-                onClick={() => handleSaveParams(true)}
+                disabled={savingParams || !defaults}
+                onClick={handleLoadDefaultsDraft}
                 className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs rounded border border-slate-700 text-slate-300 hover:bg-slate-800"
               >
                 <RotateCcw className="w-3.5 h-3.5" /> Defaults
@@ -701,7 +750,7 @@ export const Settings: React.FC<SettingsProps> = ({ selectedUniverse }) => {
               <button
                 type="button"
                 disabled={savingParams}
-                onClick={() => handleSaveParams(false)}
+                onClick={handleSaveParams}
                 className="inline-flex items-center gap-1 px-3 py-1.5 text-xs rounded bg-emerald-600 hover:bg-emerald-500 text-white font-medium"
               >
                 <Save className="w-3.5 h-3.5" /> Save Parameters
@@ -717,13 +766,13 @@ export const Settings: React.FC<SettingsProps> = ({ selectedUniverse }) => {
                 ['maxRiskPct', 'Max Initial Risk (%)', 0.5],
                 ['stopBufferAtrMultiple', 'Stop Buffer (ATR)', 0.05],
                 ['maxEma50ExtensionPct', 'Max EMA50 Extension (%)', 0.5],
-                ['tightBaseMaxDistanceToPivotPct', 'Tight Base Max Dist (%)', 0.5],
-                ['pullbackMaxAtrFromEma21', 'Pullback Max ATR vs EMA21', 0.1],
+                ['tightBaseMaxDistanceAtr', 'Tight Base Max Dist (ATR)', 0.1],
+                ['pullbackTouchAtr', 'Pullback Touch Dist (ATR)', 0.05],
                 ['triggerMinRoomLeftPct', 'Min Room Left to Pivot (%)', 0.1],
-                ['triggerMinVolMultiple', 'Min 30M Vol Multiple', 0.05],
+                ['triggerMaxAtrAboveTrigger', 'Max Entry Above Trigger (ATR)', 0.05],
                 ['setupExpirySessions', 'Setup Expiry (NSE Sessions)', 1],
                 ['nseTickSize', 'NSE Tick Size (₹)', 0.05],
-                ['priceDiscrepancyWarnPct', 'Price Discrepancy Warn (%)', 0.5],
+                ['priceDiscrepancyWarnPct', 'Price Discrepancy Warn (%)', 0.05],
               ] as Array<[keyof V7SetupParams, string, number]>
             ).map(([key, label, step]) => {
               const val = Number(paramDraft[key] ?? 0);
@@ -740,11 +789,11 @@ export const Settings: React.FC<SettingsProps> = ({ selectedUniverse }) => {
                   <input
                     type="number"
                     step={step}
-                    value={val}
+                    value={Number.isFinite(val) ? val : ''}
                     onChange={(e) =>
                       setParamDraft({
                         ...paramDraft,
-                        [key]: Number(e.target.value),
+                        [key]: e.target.value === '' ? Number.NaN : Number(e.target.value),
                       })
                     }
                     className={`w-full rounded border px-2.5 py-1.5 text-slate-100 font-mono bg-[#0B0F17] ${

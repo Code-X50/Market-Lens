@@ -230,12 +230,12 @@ export const StockDetails: React.FC<StockDetailsProps> = ({ symbol, onBack }) =>
         </div>
 
         <div className="rounded-lg border border-slate-800 bg-[#0F1522] p-3">
-          <div className="text-[11px] text-slate-400">Opportunity / Trend</div>
+          <div className="text-[11px] text-slate-400">Opp. / Trend Rank</div>
           <div className="text-base font-mono font-semibold text-slate-100 mt-0.5">
             {ev.scores.earlyOpportunityScore.toFixed(0)} / {ev.scores.trendStrength.toFixed(0)}
           </div>
           <div className="text-[10px] text-slate-400 mt-0.5">
-            Data: {ev.eligibility.dataStatusLabel}
+            Ranking only · {ev.eligibility.dataStatusLabel}
           </div>
         </div>
       </div>
@@ -353,7 +353,8 @@ export const StockDetails: React.FC<StockDetailsProps> = ({ symbol, onBack }) =>
 
         <section className="rounded-lg border border-slate-800 bg-[#0F1522] p-4 space-y-3 text-xs">
           <h2 className="text-sm font-semibold text-slate-200">
-            Score Breakdown (Trend {ev.scores.trendStrength.toFixed(0)}/100 · Opp {ev.scores.earlyOpportunityScore.toFixed(0)}/100)
+            Score Breakdown — Deterministic Rankings Only, Not Probabilities (Trend{' '}
+            {ev.scores.trendStrength.toFixed(0)}/100 · Opp {ev.scores.earlyOpportunityScore.toFixed(0)}/100)
           </h2>
           <div className="space-y-1.5">
             {ev.scores.opportunityComponents.map((c) => (

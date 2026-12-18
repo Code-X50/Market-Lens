@@ -182,3 +182,151 @@ export function tickLte(a: number, b: number): boolean {
 export function tickEq(a: number, b: number): boolean {
   return Math.abs(a - b) <= TICK_EPS;
 }
+
+/**
+ * Exact untouched MarketLens V7.0 default parameter signature shipped prior to V7.1/V7.2.
+ * Used for safe additive migration without overwriting user-customized parameters.
+ */
+const LEGACY_V70_DEFAULT_SIGNATURE = {
+  minOatTrendCount: 6,
+  requireWeeklyMrsPositive: true,
+  maxEma50ExtensionPct: 15,
+  maxDailyAtrPct: 6.5,
+  tightBaseMinRoomToPivotPct: 1,
+  tightBaseMaxRange10Pct: 8,
+  tightBaseMaxVolDryUpRatio: 1.05,
+  pullbackMaxDistanceBelowPivotPct: 10,
+  pullbackMinRoomToPivotPct: 1.5,
+  pullbackMinSupportProximityAtr: 1.25,
+  triggerMinClosePositionInBar: 0.55,
+  triggerMinRoomLeftPct: 0.8,
+  require2hCeBullishForTrigger: true,
+  setupExpirySessions: 3,
+  minRewardToRisk: 1.25,
+  maxRiskPct: 7.5,
+  stopBufferAtrMultiple: 0.15,
+  pivotConflictThresholdPct: 2.5,
+  nseTickSize: 0.05,
+  priceDiscrepancyWarnPct: 0.25,
+} as const;
+
+export function isUntouchedLegacyV70Defaults(
+  label: string,
+  parsed: Partial<V7SetupParams> | Record<string, unknown>
+): boolean {
+  if (label !== 'MarketLens V7 Defaults') return false;
+  for (const [k, expected] of Object.entries(LEGACY_V70_DEFAULT_SIGNATURE)) {
+    const actual = (parsed as Record<string, unknown>)[k];
+    if (typeof expected === 'boolean') {
+      if (actual !== expected) return false;
+    } else if (typeof actual !== 'number' || !Number.isFinite(actual) || Math.abs(actual - expected) > 1e-6) {
+      return false;
+    }
+  }
+  return true;
+}
+
+type NumericRule = { min: number; max: number; integer?: boolean };
+
+const V7_NUMERIC_PARAM_RULES: Record<
+  Exclude<keyof V7SetupParams, 'requireWeeklyMrsPositive' | 'require2hCeBullishForTrigger'>,
+  NumericRule
+> = {
+  minOatTrendCount: { min: 1, max: 8, integer: true },
+  maxEma50ExtensionPct: { min: 1, max: 100 },
+  maxDailyAtrPct: { min: 0.5, max: 30 },
+  tightBaseMaxDistanceAtr: { min: 0.1, max: 10 },
+  tightBaseMaxDistanceToPivotPct: { min: 0.5, max: 50 },
+  tightBaseMinRoomToPivotPct: { min: 0.1, max: 50 },
+  tightBaseMaxRange10Pct: { min: 0.5, max: 50 },
+  tightBaseMaxVolDryUpRatio: { min: 0.1, max: 5 },
+  tightBaseAtrCompressionRatio: { min: 0.2, max: 5 },
+  tightBaseRangeCompressionRatio: { min: 0.1, max: 5 },
+  pullbackTouchAtr: { min: 0.05, max: 5 },
+  pullbackMaxAtrFromEma21: { min: 0.05, max: 10 },
+  pullbackMaxDistanceBelowPivotPct: { min: 0.5, max: 50 },
+  pullbackMinRoomToPivotPct: { min: 0.1, max: 50 },
+  pullbackMinSupportProximityAtr: { min: 0.1, max: 10 },
+  triggerMinClosePositionInBar: { min: 0, max: 1 },
+  triggerMinVolMultiple: { min: 0, max: 10 },
+  triggerMaxDistanceAboveTriggerPct: { min: 0.1, max: 25 },
+  triggerMaxAtrAboveTrigger: { min: 0.05, max: 5 },
+  triggerMaxAtrAboveEma21: { min: 0.1, max: 10 },
+  triggerMinRoomLeftPct: { min: 0.1, max: 50 },
+  retestMaxAtrFromPivot: { min: 0.05, max: 5 },
+  setupExpirySessions: { min: 1, max: 20, integer: true },
+  minRewardToRisk: { min: 0.5, max: 10 },
+  maxRiskPct: { min: 0.5, max: 25 },
+  stopBufferAtrMultiple: { min: 0, max: 2 },
+  pivotConflictThresholdPct: { min: 0.1, max: 20 },
+  nseTickSize: { min: 0.01, max: 5 },
+  priceDiscrepancyWarnPct: { min: 0.05, max: 20 },
+};
+
+const V7_BOOLEAN_PARAMS = new Set<keyof V7SetupParams>([
+  'requireWeeklyMrsPositive',
+  'require2hCeBullishForTrigger',
+]);
+
+export function validateV7SetupParams(
+  raw: Record<string, unknown>,
+  base: V7SetupParams = getDefaultV7SetupParams()
+): { ok: true; params: V7SetupParams } | { ok: false; errors: string[] } {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return { ok: false, errors: ['Parameter payload must be a JSON object.'] };
+  }
+
+  const errors: string[] = [];
+  const merged: V7SetupParams = { ...base };
+
+  for (const [key, val] of Object.entries(raw)) {
+    if (key === 'resetToDefaults' || key === 'label') continue;
+    if (V7_BOOLEAN_PARAMS.has(key as keyof V7SetupParams)) {
+      if (typeof val !== 'boolean') {
+        errors.push(`${key} must be a boolean.`);
+      } else {
+        (merged as unknown as Record<string, unknown>)[key] = val;
+      }
+      continue;
+    }
+
+    const rule = (V7_NUMERIC_PARAM_RULES as Record<string, NumericRule | undefined>)[key];
+    if (!rule) continue;
+
+    if (typeof val !== 'number' || !Number.isFinite(val)) {
+      errors.push(`${key} must be a finite number.`);
+      continue;
+    }
+    if (rule.integer && !Number.isInteger(val)) {
+      errors.push(`${key} must be an integer.`);
+      continue;
+    }
+    if (val < rule.min || val > rule.max) {
+      errors.push(`${key} (${val}) must be between ${rule.min} and ${rule.max}.`);
+      continue;
+    }
+    (merged as unknown as Record<string, unknown>)[key] = val;
+  }
+
+  if (merged.pullbackMinRoomToPivotPct > merged.pullbackMaxDistanceBelowPivotPct) {
+    errors.push(
+      `Inverted bounds: pullbackMinRoomToPivotPct (${merged.pullbackMinRoomToPivotPct}) cannot exceed pullbackMaxDistanceBelowPivotPct (${merged.pullbackMaxDistanceBelowPivotPct}).`
+    );
+  }
+  if (merged.triggerMinRoomLeftPct > merged.pullbackMaxDistanceBelowPivotPct) {
+    errors.push(
+      `Inverted bounds: triggerMinRoomLeftPct (${merged.triggerMinRoomLeftPct}) cannot exceed pullbackMaxDistanceBelowPivotPct (${merged.pullbackMaxDistanceBelowPivotPct}).`
+    );
+  }
+  if (merged.triggerMaxAtrAboveTrigger > merged.triggerMaxAtrAboveEma21) {
+    errors.push(
+      `Inverted bounds: triggerMaxAtrAboveTrigger (${merged.triggerMaxAtrAboveTrigger}) cannot exceed triggerMaxAtrAboveEma21 (${merged.triggerMaxAtrAboveEma21}).`
+    );
+  }
+
+  if (errors.length > 0) {
+    return { ok: false, errors };
+  }
+  return { ok: true, params: merged };
+}
+

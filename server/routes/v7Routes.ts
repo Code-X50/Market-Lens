@@ -14,7 +14,13 @@ import type { Request, Response, Router } from 'express';
 import { getDb } from '../database/db.ts';
 import { getSqliteStorageHealth } from '../database/storage.ts';
 import { getSchedulerStatus } from '../jobs/scheduler.ts';
-import { getDefaultV7SetupParams, isLiveEntryDeliveryEnabled, V7_CONFIG } from '../quant/v7/config.ts';
+import {
+  getDefaultV7SetupParams,
+  isLiveEntryDeliveryEnabled,
+  V7_CONFIG,
+  validateV7SetupParams,
+} from '../quant/v7/config.ts';
+import { sortV7Evaluations, STATUS_PRECEDENCE } from '../quant/v7/evaluator.ts';
 import {
   acknowledgeV7Alerts,
   closeTrackedPositionV7,
@@ -26,6 +32,7 @@ import {
   listV7Alerts,
   loadAllV7Evaluations,
   loadLatestV7SyncProgress,
+  loadPublishedV7Snapshot,
   loadScopedV7Evaluations,
   loadV7EvaluationBySymbol,
   loadV7EventsForSymbol,
@@ -38,7 +45,7 @@ import {
   requestCancelV7Run,
   startV7SyncAndScanAsync,
 } from '../quant/v7/syncEngine.ts';
-import type { V7SymbolEvaluation } from '../quant/v7/types.ts';
+import type { V7Status, V7SymbolEvaluation } from '../quant/v7/types.ts';
 import { getMembershipAuditSummary } from '../universe/universes.ts';
 
 function matchesAlphaGroup(symbol: string, alphaGroup: string): boolean {
@@ -305,8 +312,14 @@ function computeScopedBreadthSummary(
   membershipCount: number
 ) {
   let validDailyCount = 0;
+  let validDailyChangeCount = 0;
+  let validEma21Count = 0;
+  let validSma50Count = 0;
+  let validSma200Count = 0;
   let advances = 0;
   let declines = 0;
+  let unchanged = 0;
+  let missingPriceCount = 0;
   let aboveEma21 = 0;
   let aboveSma50 = 0;
   let aboveSma200 = 0;
@@ -315,39 +328,71 @@ function computeScopedBreadthSummary(
 
   for (const r of rows) {
     const ev = r.evaluation;
-    if (!ev) continue;
-    const sec = ev.sector || r.sector || 'Unclassified';
+    const sec = ev?.sector || r.sector || 'Unclassified';
     const secRec = sectorMap.get(sec) ?? { total: 0, watchEligible: 0, trendSum: 0, advances: 0 };
     secRec.total++;
+
+    if (!ev) {
+      missingPriceCount++;
+      sectorMap.set(sec, secRec);
+      continue;
+    }
+
     if (ev.eligibility.watchEligible) {
       secRec.watchEligible++;
       secRec.trendSum += ev.scores.trendStrength;
     }
 
     const dailyDiag = ev.eligibility.timeframes['1d'];
-    if (dailyDiag.barsAvailable >= 50 && ev.price.dailyClose !== null) {
-      validDailyCount++;
+    const bars1d = Number(dailyDiag?.barsAvailable ?? 0);
+    const close = ev.price.dailyClose;
+    const changePct = ev.price.dailyChangePct;
+
+    if (close === null || !Number.isFinite(close)) {
+      missingPriceCount++;
+    } else {
+      if (bars1d >= 50) validDailyCount++;
       if (ev.price.dailySessionDate && (!latestDailyDate || ev.price.dailySessionDate > latestDailyDate)) {
         latestDailyDate = ev.price.dailySessionDate;
       }
-      if ((ev.price.dailyChangePct ?? 0) > 0) {
-        advances++;
-        secRec.advances++;
-      } else if ((ev.price.dailyChangePct ?? 0) < 0) {
-        declines++;
+
+      if (changePct === null || !Number.isFinite(changePct)) {
+        missingPriceCount++;
+      } else {
+        validDailyChangeCount++;
+        if (changePct > 0) {
+          advances++;
+          secRec.advances++;
+        } else if (changePct < 0) {
+          declines++;
+        } else {
+          unchanged++;
+        }
       }
+
       const m = ev.rawModules?.dsp?.metrics ?? {};
-      const close = ev.price.dailyClose;
-      if (typeof m.ema21 === 'number' && close > m.ema21) aboveEma21++;
-      if (typeof m.sma50 === 'number' && close > m.sma50) aboveSma50++;
-      if (typeof m.sma200 === 'number' && close > m.sma200) aboveSma200++;
+      // Per-metric valid denominators: never let short histories pollute longer moving-average denominators!
+      if (bars1d >= 21 && typeof m.ema21 === 'number' && Number.isFinite(m.ema21)) {
+        validEma21Count++;
+        if (close > m.ema21) aboveEma21++;
+      }
+      if (bars1d >= 50 && typeof m.sma50 === 'number' && Number.isFinite(m.sma50)) {
+        validSma50Count++;
+        if (close > m.sma50) aboveSma50++;
+      }
+      if (bars1d >= 200 && typeof m.sma200 === 'number' && Number.isFinite(m.sma200)) {
+        validSma200Count++;
+        if (close > m.sma200) aboveSma200++;
+      }
     }
+
     sectorMap.set(sec, secRec);
   }
 
   const coverageRatio = membershipCount > 0 ? Math.round((validDailyCount / membershipCount) * 1000) / 10 : 0;
   const isMarketWideRepresentative = coverageRatio >= 80;
-  const pct = (n: number) => (validDailyCount > 0 ? Math.round((n / validDailyCount) * 1000) / 10 : null);
+  const pctOf = (n: number, denom: number) =>
+    denom > 0 ? Math.round((n / denom) * 1000) / 10 : null;
 
   const sectorRanking = Array.from(sectorMap.entries())
     .map(([sector, s]) => ({
@@ -355,6 +400,7 @@ function computeScopedBreadthSummary(
       symbolsInUniverse: s.total,
       watchEligible: s.watchEligible,
       avgTrendStrength: s.watchEligible > 0 ? Math.round((s.trendSum / s.watchEligible) * 10) / 10 : null,
+      avgTrendStrengthBasis: 'WATCH_ELIGIBLE_ONLY' as const,
       advances: s.advances,
     }))
     .sort((a, b) => (b.avgTrendStrength ?? -1) - (a.avgTrendStrength ?? -1))
@@ -368,14 +414,40 @@ function computeScopedBreadthSummary(
     isRepresentative: isMarketWideRepresentative,
     coverageNotice: isMarketWideRepresentative
       ? null
-      : `Computed over ${validDailyCount}/${membershipCount} symbols with valid daily history (${coverageRatio}%); not representative of the full universe.`,
+      : `Computed over per-metric valid subsets (${validDailyCount}/${membershipCount} with >=50 daily bars; EMA21 n=${validEma21Count}, SMA50 n=${validSma50Count}, SMA200 n=${validSma200Count}) — not representative of the full universe.`,
     advances,
     declines,
-    pctAboveEma21: pct(aboveEma21),
-    pctAboveSma50: pct(aboveSma50),
-    pctAboveSma200: pct(aboveSma200),
+    unchanged,
+    missingPriceCount,
+    pctAboveEma21: pctOf(aboveEma21, validEma21Count),
+    pctAboveSma50: pctOf(aboveSma50, validSma50Count),
+    pctAboveSma200: pctOf(aboveSma200, validSma200Count),
+    metricDenominators: {
+      ema21: validEma21Count,
+      sma50: validSma50Count,
+      sma200: validSma200Count,
+      dailyChange: validDailyChangeCount,
+    },
     sectorRanking,
   };
+}
+
+function validateRunIdForUniverse(
+  db: ReturnType<typeof getDb>,
+  universeId: string,
+  runId: string | null
+): string | null {
+  if (!runId) return null;
+  const row = db
+    .prepare(`SELECT universe_id FROM v7_scan_runs WHERE run_id = ?`)
+    .get(runId) as { universe_id: string } | undefined;
+  if (!row) {
+    return `Requested runId "${runId}" does not exist.`;
+  }
+  if (row.universe_id.trim().toUpperCase() !== universeId.trim().toUpperCase()) {
+    return `Requested runId "${runId}" belongs to universe "${row.universe_id}", not "${universeId}".`;
+  }
+  return null;
 }
 
 export function mountV7Routes(router: Router): void {
@@ -385,17 +457,29 @@ export function mountV7Routes(router: Router): void {
     const universeId = String(req.query.universeId || 'NIFTY_500').trim().toUpperCase();
     const requestedRunId = req.query.runId ? String(req.query.runId).trim() : null;
 
-    const latestCompleteRow = db
-      .prepare(
-        `SELECT * FROM v7_scan_runs
-         WHERE universe_id = ? AND is_complete_snapshot = 1
-         ORDER BY completed_at DESC LIMIT 1`
-      )
-      .get(universeId) as Record<string, unknown> | undefined;
+    const runMismatch = validateRunIdForUniverse(db, universeId, requestedRunId);
+    if (runMismatch) {
+      res.status(400).json({ error: 'mismatched_run_id', message: runMismatch });
+      return;
+    }
+
+    const published = loadPublishedV7Snapshot(db, universeId);
+    const latestCompleteRow = (published
+      ? (db
+          .prepare(`SELECT * FROM v7_scan_runs WHERE run_id = ?`)
+          .get(published.publishedRunId) as Record<string, unknown> | undefined)
+      : undefined) ??
+      (db
+        .prepare(
+          `SELECT * FROM v7_scan_runs
+           WHERE universe_id = ? AND is_complete_snapshot = 1 AND mode NOT IN ('SINGLE_SYMBOL', 'RETRY_MISSING')
+           ORDER BY completed_at DESC LIMIT 1`
+        )
+        .get(universeId) as Record<string, unknown> | undefined);
     const latestAnyRow = db
       .prepare(
         `SELECT * FROM v7_scan_runs
-         WHERE universe_id = ?
+         WHERE universe_id = ? AND mode != 'SINGLE_SYMBOL'
          ORDER BY started_at DESC LIMIT 1`
       )
       .get(universeId) as Record<string, unknown> | undefined;
@@ -411,9 +495,11 @@ export function mountV7Routes(router: Router): void {
       runId: requestedRunId ?? lastCompleteSnapshot?.runId ?? activeRun?.runId ?? null,
     });
 
-    const evaluatedList = scoped.rows
-      .map((r) => r.evaluation)
-      .filter((e): e is V7SymbolEvaluation => e !== null);
+    const evaluatedList = sortV7Evaluations(
+      scoped.rows
+        .map((r) => r.evaluation)
+        .filter((e): e is V7SymbolEvaluation => e !== null)
+    );
 
     const earlyEntries = evaluatedList.filter((e) => e.dashboardGroup === 'EARLY_ENTRIES');
     const preparing = evaluatedList.filter((e) => e.dashboardGroup === 'PREPARING');
@@ -553,6 +639,12 @@ export function mountV7Routes(router: Router): void {
     const page = Math.max(1, Number(req.query.page ?? 1));
     const pageSize = Math.min(600, Math.max(1, Number(req.query.pageSize ?? req.query.limit ?? 50)));
 
+    const runMismatch = validateRunIdForUniverse(db, universeId, runId);
+    if (runMismatch) {
+      res.status(400).json({ error: 'mismatched_run_id', message: runMismatch });
+      return;
+    }
+
     const scoped = loadScopedV7Evaluations(db, { universeId, runId });
     const allItems = scoped.rows.map((r) =>
       r.evaluation
@@ -584,8 +676,17 @@ export function mountV7Routes(router: Router): void {
     filtered.sort((a, b) => {
       if (sortBy === 'SYMBOL') return a.symbol.localeCompare(b.symbol);
       if (sortBy === 'TREND') {
-        return (b.scores?.trendStrength ?? 0) - (a.scores?.trendStrength ?? 0) || a.symbol.localeCompare(b.symbol);
+        return (
+          (b.scores?.trendStrength ?? 0) - (a.scores?.trendStrength ?? 0) ||
+          (b.scores?.earlyOpportunityScore ?? 0) - (a.scores?.earlyOpportunityScore ?? 0) ||
+          a.symbol.localeCompare(b.symbol)
+        );
       }
+      // Default SCORE sort: status precedence first, then earlyOpportunityScore DESC, trendStrength DESC, symbol ASC
+      const pDiff =
+        (STATUS_PRECEDENCE[a.status as V7Status] ?? 99) -
+        (STATUS_PRECEDENCE[b.status as V7Status] ?? 99);
+      if (pDiff !== 0) return pDiff;
       return (
         (b.scores?.earlyOpportunityScore ?? 0) - (a.scores?.earlyOpportunityScore ?? 0) ||
         (b.scores?.trendStrength ?? 0) - (a.scores?.trendStrength ?? 0) ||
@@ -623,6 +724,12 @@ export function mountV7Routes(router: Router): void {
       : 'ALL';
     const alphaGroup = req.query.alphaGroup ? String(req.query.alphaGroup).trim().toUpperCase() : 'ALL';
     const search = String(req.query.search || '').trim().toUpperCase();
+
+    const runMismatch = validateRunIdForUniverse(db, universeId, runId);
+    if (runMismatch) {
+      res.status(400).json({ error: 'mismatched_run_id', message: runMismatch });
+      return;
+    }
 
     const scoped = loadScopedV7Evaluations(db, { universeId, runId });
     const filtered = scoped.rows
@@ -867,6 +974,13 @@ export function mountV7Routes(router: Router): void {
     const universeId = req.query.universeId ? String(req.query.universeId).trim().toUpperCase() : undefined;
     const runId = req.query.runId ? String(req.query.runId).trim() : null;
     const limit = Math.min(2000, Math.max(50, Number(req.query.limit ?? 600)));
+    if (universeId && runId) {
+      const runMismatch = validateRunIdForUniverse(db, universeId, runId);
+      if (runMismatch) {
+        res.status(400).json({ error: 'mismatched_run_id', message: runMismatch });
+        return;
+      }
+    }
     const summary = getV7CoverageSummary(db, limit, universeId ? { universeId, runId } : undefined);
     res.json(summary);
   });
@@ -926,7 +1040,17 @@ export function mountV7Routes(router: Router): void {
     const nextParams = (
       body.params && typeof body.params === 'object' ? body.params : body
     ) as Record<string, unknown>;
-    const current = saveV7Parameters(db, nextParams, label);
+    const existing = getLatestV7Parameters(db).params;
+    const validated = validateV7SetupParams(nextParams, existing);
+    if (!validated.ok) {
+      res.status(400).json({
+        error: 'validation_error',
+        message: validated.errors.join(' '),
+        details: validated.errors,
+      });
+      return;
+    }
+    const current = saveV7Parameters(db, validated.params, label);
     res.json({ current, defaults: getDefaultV7SetupParams() });
   });
 

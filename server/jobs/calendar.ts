@@ -205,11 +205,45 @@ export function addNseTradingDays(startDateStr: string, tradingDays: number): st
   return startDateStr;
 }
 
+export const DAILY_SESSION_BOUNDARIES_IST = {
+  marketCloseHHMM: 1530,
+  providerFinalHHMM: 1545,
+  eodExpectedHHMM: 1830,
+} as const;
+
+export function isDailyCandleFinalAt(sessionDate: string, now = new Date()): boolean {
+  const ist = getIstNowAt(now);
+  if (sessionDate < ist.date) return true;
+  if (sessionDate > ist.date) return false;
+  const hhmm = Number(ist.timeHHMM.replace(':', ''));
+  return hhmm >= DAILY_SESSION_BOUNDARIES_IST.providerFinalHHMM;
+}
+
+export function isWeeklyBarFinalAt(weekMondayDate: string, now = new Date()): boolean {
+  const mon = new Date(`${weekMondayDate}T12:00:00+05:30`);
+  if (!Number.isFinite(mon.getTime())) return false;
+  let lastTradingDay: string | null = null;
+  for (let offset = 0; offset < 7; offset++) {
+    const d = new Date(mon.getTime() + offset * 86400 * 1000);
+    const iso = new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'Asia/Kolkata',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+    }).format(d);
+    if (isNseTradingDay(iso)) {
+      lastTradingDay = iso;
+    }
+  }
+  if (!lastTradingDay) return false;
+  return isDailyCandleFinalAt(lastTradingDay, now);
+}
+
 export function getLatestExpectedCompletedSession(now = new Date()): string {
   const ist = getIstNowAt(now);
   let cursor = new Date(`${ist.date}T12:00:00+05:30`);
   const hhmmNum = Number(ist.timeHHMM.replace(':', ''));
-  if (!isNseTradingDay(ist.date) || hhmmNum < 1830) {
+  if (!isNseTradingDay(ist.date) || hhmmNum < DAILY_SESSION_BOUNDARIES_IST.eodExpectedHHMM) {
     cursor = new Date(cursor.getTime() - 86400 * 1000);
   }
   for (let i = 0; i < 15; i++) {

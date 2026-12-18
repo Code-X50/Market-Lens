@@ -182,13 +182,15 @@ test('Test C: Automated 30m cycle targets NIFTY_500 regardless of UI default_uni
 
   assert.equal(res.skipped, undefined);
   assert.equal(res.universeId, 'NIFTY_500');
-  assert.ok(res.scanJobId);
+  assert.ok(res.v7RunId, 'Unified V7 scheduled run must produce a v7RunId');
+  assert.equal(res.scanJobId, undefined, 'Legacy V5 scan_jobs double-scan must not run on V7 scheduled path');
+  assert.ok(res.idempotencyKey?.startsWith('NIFTY_500:30m:2026-12-16:'));
 
-  const jobRow = db
-    .prepare(`SELECT universe_id, idempotency_key FROM scan_jobs WHERE id = ?`)
-    .get(res.scanJobId!) as { universe_id: string; idempotency_key: string };
-  assert.equal(jobRow.universe_id, 'NIFTY_500');
-  assert.ok(jobRow.idempotency_key.startsWith('NIFTY_500:30m:2026-12-16:'));
+  const evalRow = db
+    .prepare(`SELECT symbol, scan_id FROM v7_evaluations WHERE scan_id = ?`)
+    .get(res.v7RunId!) as { symbol: string; scan_id: string } | undefined;
+  assert.ok(evalRow, 'V7 evaluation must be persisted for NIFTY_500 instrument');
+  assert.equal(evalRow?.symbol, 'RELIANCE');
 });
 
 // ---- TEST D: Durable Job Locks & Idempotency Prevent Overlapping / Duplicate Runs ----

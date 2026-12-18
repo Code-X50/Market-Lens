@@ -347,9 +347,12 @@ test('Case C synthetic timing matrix: low-R:R (~0.73) TIMINGTEST is rejected, va
   );
 
   // 1b. Separate genuinely valid positive fixture (tight structural invalidation, R:R >= 2.0)
+  // V7.2: valid armed fixture carries a real prior armingTime (plans without armingTime are rejected)
   const validPlan: V7SetupPlan = {
     ...lowRrPlan,
     id: 'TIMINGTEST:TIGHT_BASE:2026-12-16:VALID',
+    armingTime: lowRrPlan.createdAt,
+    watchOnlyIncomplete: false,
     nextTriggerLevel: Number((lastClose * 1.003).toFixed(2)),
     mainPivot: Number((lastClose * 1.06).toFixed(2)),
     invalidationLevel: Number((lastClose * 0.992).toFixed(2)),
@@ -561,8 +564,22 @@ test('Case D diagnostics & causality: missing benchmark, newly listed, causal im
   assert.equal(missingBench.status, 'DATA_BLOCKED');
   assert.equal(missingBench.eligibility.timeframes['1w'].failureCategory, 'MISSING_BENCHMARK');
 
-  // 2. Newly listed (e.g. 90 daily bars, current through today) -> NEWLY_LISTED
+  // 2. Short history without verified listingDate MUST report MISSING_HISTORY (never guess NEWLY_LISTED);
+  //    with verified recent listingDate, it reports NEWLY_LISTED.
   const ipoDaily = daily.slice(-90);
+  const unknownListingAge = evaluateV7Symbol({
+    symbol: 'IPOTEST',
+    instrumentId: 'NSE:IPOTEST',
+    candles1d: ipoDaily,
+    candles30m: make30mFromDaily('IPOTEST', ipoDaily.slice(-30)),
+    benchmarkDaily: bench,
+    now,
+    isReplayMode: true,
+    listingDate: null,
+  });
+  assert.equal(unknownListingAge.status, 'DATA_BLOCKED');
+  assert.equal(unknownListingAge.eligibility.timeframes['1d'].failureCategory, 'MISSING_HISTORY');
+
   const newlyListed = evaluateV7Symbol({
     symbol: 'IPOTEST',
     instrumentId: 'NSE:IPOTEST',
@@ -571,6 +588,7 @@ test('Case D diagnostics & causality: missing benchmark, newly listed, causal im
     benchmarkDaily: bench,
     now,
     isReplayMode: true,
+    listingDate: ipoDaily[0].sessionDate,
   });
   assert.equal(newlyListed.status, 'DATA_BLOCKED');
   assert.equal(newlyListed.eligibility.timeframes['1d'].failureCategory, 'NEWLY_LISTED');

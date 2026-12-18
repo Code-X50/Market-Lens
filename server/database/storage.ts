@@ -87,6 +87,9 @@ export function resolveStorageConfig(env: NodeJS.ProcessEnv = process.env): Reso
 export interface StorageHealthReport {
   backend: StorageBackendKind;
   status: 'HEALTHY' | 'DEGRADED' | 'MISCONFIGURED';
+  connected: boolean;
+  restartTested: boolean;
+  durableStorageVerified: boolean;
   persistenceVerified: boolean;
   schemaVersion: number;
   sqliteFilePath: string | null;
@@ -95,9 +98,46 @@ export interface StorageHealthReport {
   postgresConfigured: boolean;
   postgresUrlRedacted: string | null;
   postgresConnected: boolean | null;
+  postgresRuntimeStatus: 'UNSUPPORTED_FAIL_CLOSED' | 'UNVERIFIED';
   liveEntryDeliveryEnabled: boolean;
+  backupRestoreGuidance: string;
   warnings: string[];
   checkedAt: string;
+}
+
+const BACKUP_RESTORE_GUIDANCE =
+  'Create consistent backups with VACUUM INTO (or scripts/migrate-sqlite-to-pg.ts --dry-run / --execute). On corruption, preserve .db/-wal/-shm originals untouched and restore from your last verified backup.';
+
+/**
+ * Records a server boot ID on actual server startup.
+ * Only when a distinct prior server boot ID is already persisted in app_settings
+ * does MarketLens record genuine restart persistence evidence.
+ */
+export function recordServerBootForRestartVerification(
+  db: DatabaseSync,
+  bootId: string = `boot_${process.pid}_${Date.now()}`
+): { restartTested: boolean; bootCount: number } {
+  const now = new Date().toISOString();
+  const prevIdRow = db
+    .prepare(`SELECT value FROM app_settings WHERE key = 'storage_last_boot_id'`)
+    .get() as { value: string } | undefined;
+  const prevCountRow = db
+    .prepare(`SELECT value FROM app_settings WHERE key = 'storage_boot_count'`)
+    .get() as { value: string } | undefined;
+
+  const prevCount = Number(prevCountRow?.value ?? 0) || 0;
+  const isDistinctRestart = Boolean(prevIdRow?.value && prevIdRow.value !== bootId);
+  const nextCount = prevIdRow?.value === bootId ? Math.max(1, prevCount) : prevCount + 1;
+
+  const upsert = db.prepare(
+    `INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES (?, ?, ?)`
+  );
+  upsert.run('storage_last_boot_id', bootId, now);
+  upsert.run('storage_boot_count', String(nextCount), now);
+  if (isDistinctRestart) {
+    upsert.run('storage_restart_verified_at', now, now);
+  }
+  return { restartTested: isDistinctRestart || nextCount >= 2, bootCount: nextCount };
 }
 
 export function getSqliteStorageHealth(db: DatabaseSync): StorageHealthReport {
@@ -109,6 +149,9 @@ export function getSqliteStorageHealth(db: DatabaseSync): StorageHealthReport {
     return {
       backend: 'sqlite',
       status: 'MISCONFIGURED',
+      connected: false,
+      restartTested: false,
+      durableStorageVerified: false,
       persistenceVerified: false,
       schemaVersion: 0,
       sqliteFilePath: null,
@@ -117,19 +160,26 @@ export function getSqliteStorageHealth(db: DatabaseSync): StorageHealthReport {
       postgresConfigured: isPostgresUrl(process.env.DATABASE_URL),
       postgresUrlRedacted: redactPostgresUrl(process.env.DATABASE_URL),
       postgresConnected: null,
+      postgresRuntimeStatus: 'UNSUPPORTED_FAIL_CLOSED',
       liveEntryDeliveryEnabled: isLiveEntryDeliveryEnabled(),
+      backupRestoreGuidance: BACKUP_RESTORE_GUIDANCE,
       warnings: [err instanceof Error ? err.message : 'Storage configuration error'],
       checkedAt,
     };
   }
 
+  let connected = false;
   let schemaVersion = 0;
   let sqliteJournalMode: string | null = null;
-  let persistenceVerified = false;
+  let restartTested = false;
+  let durableStorageVerified = false;
   let sqliteFileBytes: number | null = null;
   let sqliteFileDisplay: string | null = null;
 
   try {
+    const ping = db.prepare(`SELECT 1 AS ok`).get() as { ok?: number } | undefined;
+    connected = ping?.ok === 1;
+
     const m = db.prepare(`SELECT MAX(version) as v FROM schema_migrations`).get() as
       | { v: number | null }
       | undefined;
@@ -137,24 +187,41 @@ export function getSqliteStorageHealth(db: DatabaseSync): StorageHealthReport {
     const jm = db.prepare(`PRAGMA journal_mode`).get() as { journal_mode?: string } | undefined;
     sqliteJournalMode = jm?.journal_mode ?? null;
 
+    const restartRow = db
+      .prepare(`SELECT value FROM app_settings WHERE key = 'storage_restart_verified_at'`)
+      .get() as { value: string } | undefined;
+    restartTested = Boolean(restartRow?.value);
+
     const dbList = db.prepare(`PRAGMA database_list`).all() as Array<{ name: string; file: string }>;
     const mainFile = dbList.find((d) => d.name === 'main')?.file ?? '';
     if (mainFile && fs.existsSync(mainFile)) {
       sqliteFileBytes = fs.statSync(mainFile).size;
       sqliteFileDisplay = path.basename(mainFile);
-      persistenceVerified = schemaVersion >= 3 && !config.isEphemeralWarning;
+      // File path and schema version alone NEVER prove durable volume persistence.
+      // Explicit durable-volume attestation + restart evidence + non-ephemeral path are required.
+      const hasDurableVolumeEvidence =
+        process.env.MARKETLENS_DURABLE_VOLUME_VERIFIED === 'true' &&
+        !config.isEphemeralWarning;
+      durableStorageVerified =
+        connected && schemaVersion >= 3 && restartTested && hasDurableVolumeEvidence;
     } else if (mainFile === '') {
       sqliteFileDisplay = ':memory:';
-      persistenceVerified = false;
+      restartTested = false;
+      durableStorageVerified = false;
     }
   } catch {
-    persistenceVerified = false;
+    connected = false;
+    restartTested = false;
+    durableStorageVerified = false;
   }
 
   return {
     backend: config.backend,
-    status: config.warnings.length > 0 ? 'DEGRADED' : 'HEALTHY',
-    persistenceVerified,
+    status: !connected ? 'MISCONFIGURED' : config.warnings.length > 0 ? 'DEGRADED' : 'HEALTHY',
+    connected,
+    restartTested,
+    durableStorageVerified,
+    persistenceVerified: durableStorageVerified,
     schemaVersion,
     sqliteFilePath: sqliteFileDisplay,
     sqliteFileBytes,
@@ -162,7 +229,9 @@ export function getSqliteStorageHealth(db: DatabaseSync): StorageHealthReport {
     postgresConfigured: config.hasPostgresUrl,
     postgresUrlRedacted: config.postgresUrlRedacted,
     postgresConnected: null,
+    postgresRuntimeStatus: 'UNSUPPORTED_FAIL_CLOSED',
     liveEntryDeliveryEnabled: isLiveEntryDeliveryEnabled(),
+    backupRestoreGuidance: BACKUP_RESTORE_GUIDANCE,
     warnings: config.warnings,
     checkedAt,
   };
@@ -174,9 +243,14 @@ export async function getFullStorageHealth(db: DatabaseSync): Promise<StorageHea
     const pg = await checkPgHealth();
     base.postgresConnected = pg.connected;
     if (base.backend === 'postgres') {
-      base.persistenceVerified = pg.connected && (pg.migrationVersion ?? 0) >= 3;
-      base.status = pg.connected ? 'HEALTHY' : 'MISCONFIGURED';
-      if (pg.error) base.warnings = [...base.warnings, pg.error];
+      base.durableStorageVerified = false;
+      base.persistenceVerified = false;
+      base.status = 'MISCONFIGURED';
+      base.warnings = [
+        ...base.warnings,
+        'DB_BACKEND=postgres runtime repositories are not yet cut over (UNSUPPORTED_FAIL_CLOSED).',
+        ...(pg.error ? [pg.error] : []),
+      ];
     }
   }
   return base;

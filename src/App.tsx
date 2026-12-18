@@ -172,6 +172,25 @@ const Shell: React.FC<{ onLogout: () => void }> = ({ onLogout }) => {
 
   const dash = dashboardQuery.data;
   const syncRunning = Boolean(dash?.syncRunning);
+  const prevSyncRunningRef = useRef<boolean>(false);
+  const prevRunIdRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    const prevRunning = prevSyncRunningRef.current;
+    const prevRunId = prevRunIdRef.current;
+    const currentRunId = dash?.runId ?? null;
+    prevSyncRunningRef.current = syncRunning;
+    prevRunIdRef.current = currentRunId;
+
+    if ((prevRunning && !syncRunning) || (currentRunId && prevRunId && currentRunId !== prevRunId)) {
+      void qc.invalidateQueries({ queryKey: ['v7-scanner'] });
+      void qc.invalidateQueries({ queryKey: ['v7-coverage'] });
+      void qc.invalidateQueries({ queryKey: ['v7-runs'] });
+      void qc.invalidateQueries({ queryKey: ['v7-watchlist-evals'] });
+      void qc.invalidateQueries({ queryKey: ['v7-symbol'] });
+    }
+  }, [syncRunning, dash?.runId, qc]);
+
   const alerts: V7PersistedAlert[] = dash?.alerts ?? [];
   const unreadCount = dash?.unacknowledgedAlertsCount ?? 0;
 

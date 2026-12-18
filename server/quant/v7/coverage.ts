@@ -205,14 +205,14 @@ export function evaluateV7Eligibility(args: {
   let detail1d: string | null = null;
   const err1dCat = classifyErrorString(syncMeta?.lastDailyError);
 
-  // Determine whether a short history is genuinely newly listed vs a truncated download
+  // Require a verified ISO listingDate to classify NEWLY_LISTED; never guess from short bar counts alone
+  const hasVerifiedListingDate =
+    typeof listingDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(listingDate.trim());
   const isVerifiedNewListing = (() => {
     if (candles1d.length === 0 || candles1d.length >= V7_CONFIG.requiredBars['1d']) return false;
-    if (listingDate) {
-      const sessionsSinceListing = countNseSessionsBetween(listingDate, expectedDailyDate);
-      return sessionsSinceListing < V7_CONFIG.requiredBars['1d'];
-    }
-    return candles1d.length <= V7_CONFIG.newlyListedMaxDailyBars && last1d !== null && lag1d <= 2;
+    if (!hasVerifiedListingDate) return false;
+    const sessionsSinceListing = countNseSessionsBetween(listingDate!.trim(), expectedDailyDate);
+    return sessionsSinceListing < V7_CONFIG.requiredBars['1d'];
   })();
 
   if (!hasBenchmark1d) {
@@ -227,10 +227,12 @@ export function evaluateV7Eligibility(args: {
   } else if (candles1d.length < V7_CONFIG.requiredBars['1d']) {
     if (isVerifiedNewListing) {
       cat1d = 'NEWLY_LISTED';
-      detail1d = `Recent listing with ${candles1d.length}/${V7_CONFIG.requiredBars['1d']} daily bars (first bar ${candles1d[0].sessionDate}).`;
+      detail1d = `Verified recent listing (${listingDate!.trim()}) with ${candles1d.length}/${V7_CONFIG.requiredBars['1d']} daily bars.`;
     } else {
       cat1d = err1dCat ?? 'MISSING_HISTORY';
-      detail1d = `${candles1d.length}/${V7_CONFIG.requiredBars['1d']} daily bars available${listingDate ? ` (listed ${listingDate}; short download)` : ''}.`;
+      detail1d = hasVerifiedListingDate
+        ? `${candles1d.length}/${V7_CONFIG.requiredBars['1d']} daily bars available (listed ${listingDate!.trim()}; short download).`
+        : `${candles1d.length}/${V7_CONFIG.requiredBars['1d']} daily bars available (listing age unknown — cannot verify newly listed status).`;
     }
   } else if (!isReplayMode && lag1d >= V7_CONFIG.freshness.staleDailyLagSessions) {
     cat1d = 'STALE';

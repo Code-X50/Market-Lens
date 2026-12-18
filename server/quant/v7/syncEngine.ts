@@ -33,8 +33,12 @@ import {
   getLatestV7Parameters,
   listOpenPositionsV7,
   loadActiveV7Setup,
+  loadPublishedV7Snapshot,
   loadRecentV7SetupsForSymbol,
+  loadV7EventsForSymbol,
   persistV7Evaluation,
+  publishFullV7Snapshot,
+  publishMergedRetryV7Snapshot,
   saveV7SyncJobProgress,
 } from './persistence.ts';
 import type {
@@ -50,7 +54,8 @@ let activeSyncKey: string | null = null;
 let currentLiveProgress: V7SyncProgress | null = null;
 let cancelRequestedRunId: string | null = null;
 
-const DEFAULT_LEASE_MS = 3 * 60 * 1000; // 3 minutes per work item lease
+export const DEFAULT_WORK_LEASE_MS = 60_000; // 60s work item lease for bounded crash recovery
+const DEFAULT_LEASE_MS = DEFAULT_WORK_LEASE_MS;
 const RETRY_BASE_DELAY_MS = 15_000;
 
 export function getActiveV7SyncProgress(): V7SyncProgress | null {
@@ -75,8 +80,8 @@ export function requestCancelV7Run(db: DatabaseSync, runId?: string): boolean {
   return true;
 }
 
-function getDateDaysAgo(days: number): string {
-  return new Date(Date.now() - days * 86400_000).toISOString().slice(0, 10);
+function getDateDaysAgo(days: number, fromDate = new Date()): string {
+  return new Date(fromDate.getTime() - days * 86400_000).toISOString().slice(0, 10);
 }
 
 function classifyProviderError(msg: string): {
@@ -403,6 +408,21 @@ export function resolveScopedV7Targets(
     };
   }
 
+  const published = loadPublishedV7Snapshot(db, universeId);
+  const publishedAnalyzedSet = new Set<string>();
+  const publishedBlockedSet = new Set<string>();
+  if (published) {
+    for (const r of db
+      .prepare(
+        `SELECT UPPER(instrument_id) as inst_id, processing_outcome
+         FROM v7_run_evaluations WHERE run_id = ?`
+      )
+      .all(published.publishedRunId) as Array<{ inst_id: string; processing_outcome: string }>) {
+      if (r.processing_outcome === 'ANALYZED') publishedAnalyzedSet.add(r.inst_id);
+      else publishedBlockedSet.add(r.inst_id);
+    }
+  }
+
   const failedRows = db
     .prepare(
       `SELECT DISTINCT instrument_id FROM v7_coverage_diagnostics
@@ -429,12 +449,16 @@ export function resolveScopedV7Targets(
     m30Counts.set(r.instrument_id.toUpperCase(), r.c);
   }
 
-  const filtered = ordered.filter(
-    (item) =>
-      missingSet.has(item.instrumentId) ||
-      (dailyCounts.get(item.instrumentId) ?? 0) < V7_CONFIG.requiredBars['1d'] ||
-      (m30Counts.get(item.instrumentId) ?? 0) < V7_CONFIG.requiredBars['30m']
-  );
+  const filtered = ordered.filter((item) => {
+    const hasEnoughBars =
+      (dailyCounts.get(item.instrumentId) ?? 0) >= V7_CONFIG.requiredBars['1d'] &&
+      (m30Counts.get(item.instrumentId) ?? 0) >= V7_CONFIG.requiredBars['30m'];
+    if (published) {
+      if (publishedBlockedSet.has(item.instrumentId)) return true;
+      if (publishedAnalyzedSet.has(item.instrumentId) && hasEnoughBars) return false;
+    }
+    return missingSet.has(item.instrumentId) || !hasEnoughBars;
+  });
 
   return {
     universeId,
@@ -480,7 +504,7 @@ export async function syncBenchmarksForV7(
       const fromDate = needsFull ? from3y : getDateDaysAgo(V7_CONFIG.sync.incrementalDailyDays);
 
       const candles = await withBackoffRetry(() =>
-        providerManager.yahoo.fetchBenchmarkHistory({
+        providerManager.fetchV7BenchmarkDaily(db, {
           benchmarkSymbol: benchSym,
           from: fromDate,
           to: todayStr,
@@ -567,6 +591,7 @@ export function evaluateSingleSymbolFromDbV7(
   const candles30m = load30mCandles(db, instrumentId, adjustmentMode);
   const existingPlan = loadActiveV7Setup(db, sym);
   const priorPlans = loadRecentV7SetupsForSymbol(db, sym, 15);
+  const existingEvents = loadV7EventsForSymbol(db, sym, 40);
   const openPos = listOpenPositionsV7(db).find((p) => p.symbol === sym) ?? null;
   const marketContext = computeMarketContextFromBenchmark(benchDaily, benchmarkSymbol);
 
@@ -583,6 +608,7 @@ export function evaluateSingleSymbolFromDbV7(
     benchmarkSymbol,
     existingPlan,
     existingPlansHistory: priorPlans,
+    existingEvents,
     existingPosition: openPos,
     marketContext,
     now,
@@ -690,6 +716,7 @@ export function runV7LocalScan(
     const candles30m = load30mCandles(db, id, adjustmentMode);
     const existingPlan = loadActiveV7Setup(db, sym);
     const priorPlans = loadRecentV7SetupsForSymbol(db, sym, 15);
+    const existingEvents = loadV7EventsForSymbol(db, sym, 40);
     const openPos = openPosBySym.get(sym) ?? null;
 
     const ev = evaluateV7Symbol({
@@ -705,6 +732,7 @@ export function runV7LocalScan(
       benchmarkSymbol,
       existingPlan,
       existingPlansHistory: priorPlans,
+      existingEvents,
       existingPosition: openPos,
       marketContext,
       now,
@@ -818,6 +846,66 @@ export function claimNextSqliteWorkBatch(
     }
     throw err;
   }
+}
+
+/**
+ * Owner-fenced work item commit: updates the item ONLY if this worker still holds the
+ * active `IN_PROGRESS` lease (`worker_id = ? AND state = 'IN_PROGRESS'`).
+ * Returns `false` when a replaced/stale worker attempts a late commit.
+ */
+export function commitFencedV7WorkItem(
+  db: DatabaseSync,
+  args: {
+    runId: string;
+    instrumentId: string;
+    workerId: string;
+    nextState: V7ProcessingOutcome;
+    processedTimeframesJson: string;
+    lastSuccessAt: string | null;
+    nextRetryAt: string | null;
+    provider: string | null;
+    failureCategory: string | null;
+    failureDetail: string | null;
+    evaluatedStatus: string;
+    watchEligible: boolean;
+    triggerEligible: boolean;
+    updatedAt: string;
+  }
+): boolean {
+  const info = db
+    .prepare(
+      `UPDATE v7_scan_work_items
+       SET state = ?,
+           processed_timeframes_json = ?,
+           lease_expires_at = NULL,
+           last_success_at = COALESCE(?, last_success_at),
+           next_retry_at = ?,
+           provider = COALESCE(?, provider),
+           failure_category = ?,
+           failure_detail = ?,
+           evaluated_status = ?,
+           watch_eligible = ?,
+           trigger_eligible = ?,
+           updated_at = ?
+       WHERE run_id = ? AND instrument_id = ? AND worker_id = ? AND state = 'IN_PROGRESS'`
+    )
+    .run(
+      args.nextState,
+      args.processedTimeframesJson,
+      args.lastSuccessAt,
+      args.nextRetryAt,
+      args.provider,
+      args.failureCategory,
+      args.failureDetail,
+      args.evaluatedStatus,
+      args.watchEligible ? 1 : 0,
+      args.triggerEligible ? 1 : 0,
+      args.updatedAt,
+      args.runId,
+      args.instrumentId,
+      args.workerId
+    );
+  return Number(info.changes ?? 0) === 1;
 }
 
 export interface DurableRunCounts {
@@ -998,7 +1086,7 @@ function syncRunTableRow(
 export async function runV7SyncAndScan(
   db: DatabaseSync,
   options?: {
-    mode?: 'SYNC_AND_SCAN' | 'RETRY_MISSING' | 'SCHEDULED_30M' | 'SINGLE_SYMBOL';
+    mode?: 'SYNC_AND_SCAN' | 'RETRY_MISSING' | 'SCHEDULED_30M' | 'EOD_UPDATE' | 'SINGLE_SYMBOL';
     universeId?: string;
     symbols?: string[];
     /** @deprecated Ignored for full-universe modes to prevent silent universe truncation. */
@@ -1010,6 +1098,10 @@ export async function runV7SyncAndScan(
     forceRefreshDaily?: boolean;
     isHistoricalHydration?: boolean;
     resumeRunId?: string;
+    /** Optional explicit target candle / slot identifier for snapshot publication & slot coordination. */
+    targetCandle?: string;
+    /** Optional injected as-of clock for deterministic testing and scheduled-slot evaluation. */
+    now?: Date;
     /** Optional test hook to stop after processing N work items (simulates crash/restart recovery). */
     stopAfterItems?: number;
     /** Optional max retries per work item inside this invocation before marking RETRY_SCHEDULED. */
@@ -1079,11 +1171,12 @@ export async function runV7SyncAndScan(
   }
 
   const run = async (): Promise<V7SyncAndScanResult> => {
-    const startedAt = new Date().toISOString();
+    const evalNow = options?.now ?? new Date();
+    let startedAt = evalNow.toISOString();
     const adjustmentMode = getAdjustmentMode(db);
-    const expectedDailyDate = getLatestExpectedCompletedSession();
-    const todayStr = new Date().toISOString().slice(0, 10);
-    const from3y = getDateDaysAgo(V7_CONFIG.sync.dailyLookbackCalendarDays);
+    const expectedDailyDate = getLatestExpectedCompletedSession(evalNow);
+    const todayStr = evalNow.toISOString().slice(0, 10);
+    const from3y = getDateDaysAgo(V7_CONFIG.sync.dailyLookbackCalendarDays, evalNow);
     const paramRow = getLatestV7Parameters(db);
     const concurrency = Math.max(
       1,
@@ -1092,7 +1185,7 @@ export async function runV7SyncAndScan(
     const batchSize = Math.max(1, Math.min(100, options?.batchSize ?? V7_CONFIG.sync.batchSize));
     const maxItemAttempts = Math.max(1, options?.maxItemAttempts ?? 2);
     const workerPrefix = `w_${process.pid}_${crypto.randomBytes(2).toString('hex')}`;
-    const targetCandle = expectedDailyDate;
+    let targetCandle = options?.targetCandle ?? expectedDailyDate;
 
     let runId: string;
     let membershipSnapshotId: string | null = null;
@@ -1101,7 +1194,7 @@ export async function runV7SyncAndScan(
     if (options?.resumeRunId) {
       const existing = db
         .prepare(
-          `SELECT run_id, universe_id, membership_snapshot_id, total_symbols
+          `SELECT run_id, universe_id, membership_snapshot_id, target_candle, started_at, total_symbols
            FROM v7_scan_runs WHERE run_id = ?`
         )
         .get(options.resumeRunId) as
@@ -1109,6 +1202,8 @@ export async function runV7SyncAndScan(
             run_id: string;
             universe_id: string;
             membership_snapshot_id: string | null;
+            target_candle: string | null;
+            started_at: string | null;
             total_symbols: number;
           }
         | undefined;
@@ -1118,15 +1213,18 @@ export async function runV7SyncAndScan(
       runId = existing.run_id;
       membershipSnapshotId = existing.membership_snapshot_id;
       totalUniverseSymbols = existing.total_symbols;
+      if (existing.target_candle) targetCandle = existing.target_candle;
+      if (existing.started_at) startedAt = existing.started_at;
+      const resumeNowIso = evalNow.toISOString();
       // Make due retry items immediately claimable on explicit resume / retry-missing
       db.prepare(
         `UPDATE v7_scan_work_items
          SET next_retry_at = ?
          WHERE run_id = ? AND state = 'RETRY_SCHEDULED'`
-      ).run(startedAt, runId);
+      ).run(resumeNowIso, runId);
       db.prepare(
         `UPDATE v7_scan_runs SET status = 'RUNNING', updated_at = ?, completed_at = NULL WHERE run_id = ?`
-      ).run(startedAt, runId);
+      ).run(resumeNowIso, runId);
     } else {
       const scoped = resolveScopedV7Targets(db, {
         universeId,
@@ -1143,17 +1241,18 @@ export async function runV7SyncAndScan(
       try {
         db.prepare(
           `INSERT INTO v7_scan_runs (
-            run_id, mode, universe_id, membership_snapshot_id, target_candle, config_version,
-            status, requested_timeframes_json, total_symbols, pending_count, running_count,
-            retry_due_count, analyzed_count, blocked_count, terminal_error_count,
+            run_id, mode, universe_id, membership_snapshot_id, target_candle, adjustment_mode,
+            config_version, status, requested_timeframes_json, total_symbols, pending_count,
+            running_count, retry_due_count, analyzed_count, blocked_count, terminal_error_count,
             is_complete_snapshot, started_at, updated_at, message
-          ) VALUES (?, ?, ?, ?, ?, ?, 'PENDING', ?, ?, ?, 0, 0, 0, 0, 0, 0, ?, ?, ?)`
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, 'PENDING', ?, ?, ?, 0, 0, 0, 0, 0, 0, ?, ?, ?)`
         ).run(
           runId,
           mode,
           scoped.universeId,
           membershipSnapshotId,
           targetCandle,
+          adjustmentMode,
           paramRow.version,
           requestedTfJson,
           totalUniverseSymbols,
@@ -1357,9 +1456,9 @@ export async function runV7SyncAndScan(
           try {
             const fromDate = needsFull1d
               ? from3y
-              : getDateDaysAgo(V7_CONFIG.sync.incrementalDailyDays);
+              : getDateDaysAgo(V7_CONFIG.sync.incrementalDailyDays, evalNow);
             const fetched1d = await withBackoffRetry(() =>
-              providerManager.yahoo.fetchHistoricalDaily({
+              providerManager.fetchV7DailyCandles(db, {
                 symbol: sym,
                 exchange: 'NSE',
                 from: fromDate,
@@ -1444,7 +1543,7 @@ export async function runV7SyncAndScan(
             c: number;
             latest: string | null;
           };
-          const toMs = Date.now();
+          const toMs = evalNow.getTime();
           const needsFull30m = !cov30m || cov30m.c < V7_CONFIG.requiredBars['30m'] || !cov30m.latest;
           let fromMs = toMs - V7_CONFIG.sync.intradayLookbackCalendarDays * 86400_000;
           if (!needsFull30m && cov30m.latest) {
@@ -1456,7 +1555,7 @@ export async function runV7SyncAndScan(
           }
 
           const fetched30m = await withBackoffRetry(() =>
-            providerManager.yahoo.fetchHistorical30m({
+            providerManager.fetchV7Intraday30mCandles(db, {
               symbol: sym,
               exchange: 'NSE',
               fromMs,
@@ -1545,6 +1644,7 @@ export async function runV7SyncAndScan(
         const candles30m = load30mCandles(db, instrumentId, adjustmentMode);
         const existingPlan = loadActiveV7Setup(db, sym);
         const priorPlans = loadRecentV7SetupsForSymbol(db, sym, 15);
+        const existingEvents = loadV7EventsForSymbol(db, sym, 40);
         const openPos = openPosBySym.get(sym) ?? null;
 
         const ev = evaluateV7Symbol({
@@ -1560,9 +1660,10 @@ export async function runV7SyncAndScan(
           benchmarkSymbol,
           existingPlan,
           existingPlansHistory: priorPlans,
+          existingEvents,
           existingPosition: openPos,
           marketContext,
-          now: new Date(),
+          now: evalNow,
           isCachedSnapshot: false,
           isHistoricalHydration: Boolean(options?.isHistoricalHydration),
           params: paramRow.params,
@@ -1577,24 +1678,7 @@ export async function runV7SyncAndScan(
           },
         });
 
-        logPriceDiscrepancyIfNeeded(db, {
-          instrumentId,
-          symbol: sym,
-          exchange: ev.exchange,
-          adjustmentMode,
-          snapshot: ev.price,
-        });
-
-        const persisted = persistV7Evaluation(db, ev, {
-          scanId: runId,
-          universeId,
-          membershipSnapshotId,
-          targetCandle,
-          emitAlerts: !options?.isHistoricalHydration,
-        });
-        alertsEmitted += persisted.alertsInserted;
-
-        // 4. Determine work item terminal/retry state
+        // 4. Determine work item terminal/retry state & commit ONLY under active owner fence!
         const doneIso = new Date().toISOString();
         let nextState: V7ProcessingOutcome;
         let nextRetryAt: string | null = null;
@@ -1616,21 +1700,43 @@ export async function runV7SyncAndScan(
         if (ev.eligibility.timeframes['2h'].barsAvailable > 0) processedTfs.push('2h');
         if (ev.eligibility.timeframes['30m'].barsAvailable > 0) processedTfs.push('30m');
 
-        updateWorkItem.run(
-          nextState,
-          JSON.stringify(processedTfs),
-          dailySuccessAt || m30SuccessAt || null,
-          nextRetryAt,
-          providerUsed,
-          failureCategory ?? ev.eligibility.timeframes['30m'].failureCategory,
-          dailyError || m30Error || ev.eligibility.timeframes['30m'].failureDetail || null,
-          ev.status,
-          ev.eligibility.watchEligible ? 1 : 0,
-          ev.eligibility.triggerEligible ? 1 : 0,
-          doneIso,
+        const fenced = commitFencedV7WorkItem(db, {
           runId,
-          instrumentId
-        );
+          instrumentId,
+          workerId: workerPrefix,
+          nextState,
+          processedTimeframesJson: JSON.stringify(processedTfs),
+          lastSuccessAt: dailySuccessAt || m30SuccessAt || null,
+          nextRetryAt,
+          provider: providerUsed,
+          failureCategory: failureCategory ?? ev.eligibility.timeframes['30m'].failureCategory,
+          failureDetail: dailyError || m30Error || ev.eligibility.timeframes['30m'].failureDetail || null,
+          evaluatedStatus: ev.status,
+          watchEligible: ev.eligibility.watchEligible,
+          triggerEligible: ev.eligibility.triggerEligible,
+          updatedAt: doneIso,
+        });
+        if (!fenced) {
+          // Another worker reclaimed this expired lease; skip persisting stale decisions!
+          return;
+        }
+
+        logPriceDiscrepancyIfNeeded(db, {
+          instrumentId,
+          symbol: sym,
+          exchange: ev.exchange,
+          adjustmentMode,
+          snapshot: ev.price,
+        });
+
+        const persisted = persistV7Evaluation(db, ev, {
+          scanId: runId,
+          universeId,
+          membershipSnapshotId,
+          targetCandle,
+          emitAlerts: !options?.isHistoricalHydration,
+        });
+        alertsEmitted += persisted.alertsInserted;
       };
 
       // Claim batches until queue exhausted, cancelled, or stopAfterItems reached
@@ -1688,12 +1794,16 @@ export async function runV7SyncAndScan(
       const finalCounts = computeDurableRunCounts(db, runId);
       const incompleteCount = finalCounts.pending + finalCounts.running + finalCounts.retryScheduled;
       const isCancelled = cancelRequestedRunId === runId;
-      const isCompleteSnapshot = !isCancelled && !stoppedEarlyForLimit && incompleteCount === 0;
+      const completedAllWork = !isCancelled && !stoppedEarlyForLimit && incompleteCount === 0;
+      const isFullUniverseMode =
+        mode === 'SYNC_AND_SCAN' || mode === 'SCHEDULED_30M' || mode === 'EOD_UPDATE';
+      // SINGLE_SYMBOL and RETRY_MISSING runs never masquerade as full-universe complete snapshots!
+      const isCompleteSnapshot = isFullUniverseMode && completedAllWork;
 
       let finalStatus: V7RunStatus;
       if (isCancelled) {
         finalStatus = 'CANCELLED';
-      } else if (!isCompleteSnapshot) {
+      } else if (!completedAllWork) {
         finalStatus = 'PARTIAL';
       } else if (finalCounts.terminalError > 0 || progress.dailyFailed > 0 || progress.intraday30mFailed > 0) {
         finalStatus = 'COMPLETED_WITH_ERRORS';
@@ -1723,6 +1833,42 @@ export async function runV7SyncAndScan(
           : null;
 
       syncRunTableRow(db, runId, progress, finalCounts, isCompleteSnapshot, errSummary);
+
+      // Atomic snapshot publication:
+      // - Full-universe runs publish directly (rejecting older workers / older targetCandles).
+      // - RETRY_MISSING runs atomically merge ONLY recovered rows into an identical-scope base snapshot.
+      // - SINGLE_SYMBOL runs never displace the published full-universe snapshot.
+      if (isCompleteSnapshot) {
+        publishFullV7Snapshot(db, {
+          universeId,
+          runId,
+          membershipSnapshotId,
+          targetCandle,
+          adjustmentMode,
+          configVersion: paramRow.version,
+          sourceStartedAt: startedAt,
+          totalSymbols: finalCounts.totalUniverse || progress.totalSymbols,
+          analyzedCount: finalCounts.analyzed,
+          blockedCount: finalCounts.blocked + finalCounts.terminalError,
+          watchEligibleCount: finalCounts.watchEligible,
+          triggerEligibleCount: finalCounts.triggerEligible,
+          publishedAt: progress.completedAt,
+        });
+      } else if (mode === 'RETRY_MISSING' && completedAllWork) {
+        const mergeRes = publishMergedRetryV7Snapshot(db, {
+          universeId,
+          retryRunId: runId,
+          membershipSnapshotId,
+          targetCandle,
+          adjustmentMode,
+          configVersion: paramRow.version,
+          publishedAt: progress.completedAt,
+        });
+        if (mergeRes.merged) {
+          progress.message = `${progress.message} Merged +${mergeRes.recoveredCount} into published snapshot ${mergeRes.publishedRunId}.`;
+          syncRunTableRow(db, runId, progress, finalCounts, false, errSummary);
+        }
+      }
 
       return {
         jobId: runId,
@@ -1793,43 +1939,88 @@ export async function resumeV7ScanRun(
 }
 
 /**
- * Startup crash recovery for durable V7 scan runs:
- * Resets any orphaned RUNNING work items to RETRY_DUE (leaving COMPLETED and BLOCKED untouched)
- * and checkpoints interrupted RUNNING/PENDING runs to PARTIAL so they can resume cleanly.
+ * Startup & lease-expiry crash recovery for durable V7 scan runs:
+ * Resets orphaned `IN_PROGRESS` (and legacy `RUNNING`) work items to canonical `RETRY_SCHEDULED`
+ * (leaving `ANALYZED` / `BLOCKED` untouched) and checkpoints interrupted runs to `PARTIAL`.
+ * When `onlyExpiredLeases: true`, active concurrent workers holding unexpired 60s leases are NEVER reset!
  */
-export function recoverInterruptedV7Runs(db: DatabaseSync): {
+export function recoverInterruptedV7Runs(
+  db: DatabaseSync,
+  options?: { nowIso?: string; onlyExpiredLeases?: boolean }
+): {
   recoveredRuns: number;
   resetWorkItems: number;
 } {
-  const nowIso = new Date().toISOString();
+  const nowIso = options?.nowIso ?? new Date().toISOString();
+  const onlyExpired = Boolean(options?.onlyExpiredLeases);
   const orphanedRuns = db
-    .prepare(`SELECT run_id FROM v7_scan_runs WHERE status IN ('RUNNING', 'PENDING')`)
-    .all() as Array<{ run_id: string }>;
+    .prepare(`SELECT run_id, mode FROM v7_scan_runs WHERE status IN ('RUNNING', 'PENDING')`)
+    .all() as Array<{ run_id: string; mode: string }>;
 
   if (orphanedRuns.length === 0) {
     return { recoveredRuns: 0, resetWorkItems: 0 };
   }
 
   let resetWorkItems = 0;
-  db.exec('BEGIN');
+  let recoveredRuns = 0;
+  db.exec('BEGIN IMMEDIATE');
   try {
     for (const r of orphanedRuns) {
-      const info = db
-        .prepare(
-          `UPDATE v7_scan_work_items
-           SET state = 'RETRY_DUE',
-               worker_id = NULL,
-               lease_expires_at = NULL,
-               next_retry_at = ?,
-               updated_at = ?
-           WHERE run_id = ? AND state = 'RUNNING'`
-        )
-        .run(nowIso, nowIso, r.run_id);
+      const info = onlyExpired
+        ? db
+            .prepare(
+              `UPDATE v7_scan_work_items
+               SET state = 'RETRY_SCHEDULED',
+                   worker_id = NULL,
+                   lease_expires_at = NULL,
+                   next_retry_at = ?,
+                   updated_at = ?
+               WHERE run_id = ?
+                 AND state IN ('IN_PROGRESS', 'RUNNING')
+                 AND (lease_expires_at IS NULL OR lease_expires_at <= ?)`
+            )
+            .run(nowIso, nowIso, r.run_id, nowIso)
+        : db
+            .prepare(
+              `UPDATE v7_scan_work_items
+               SET state = 'RETRY_SCHEDULED',
+                   worker_id = NULL,
+                   lease_expires_at = NULL,
+                   next_retry_at = ?,
+                   updated_at = ?
+               WHERE run_id = ?
+                 AND state IN ('IN_PROGRESS', 'RUNNING')`
+            )
+            .run(nowIso, nowIso, r.run_id);
       resetWorkItems += Number(info.changes ?? 0);
 
       const counts = computeDurableRunCounts(db, r.run_id);
+      // If unexpired concurrent workers are still running this run, keep run RUNNING!
+      if (onlyExpired && counts.running > 0) {
+        db.prepare(
+          `UPDATE v7_scan_runs
+           SET pending_count = ?, running_count = ?, retry_due_count = ?,
+               analyzed_count = ?, blocked_count = ?, terminal_error_count = ?,
+               updated_at = ?
+           WHERE run_id = ?`
+        ).run(
+          counts.pending,
+          counts.running,
+          counts.retryScheduled,
+          counts.analyzed,
+          counts.blocked,
+          counts.terminalError,
+          nowIso,
+          r.run_id
+        );
+        continue;
+      }
+
+      recoveredRuns++;
       const hasRemaining = counts.pending + counts.running + counts.retryScheduled > 0;
       const nextStatus = hasRemaining ? 'PARTIAL' : 'COMPLETED';
+      const isFullUniverseMode =
+        r.mode === 'SYNC_AND_SCAN' || r.mode === 'SCHEDULED_30M' || r.mode === 'EOD_UPDATE';
       db.prepare(
         `UPDATE v7_scan_runs
          SET status = ?,
@@ -1848,7 +2039,7 @@ export function recoverInterruptedV7Runs(db: DatabaseSync): {
          WHERE run_id = ?`
       ).run(
         nextStatus,
-        hasRemaining ? 0 : 1,
+        !hasRemaining && isFullUniverseMode ? 1 : 0,
         counts.pending,
         counts.retryScheduled,
         counts.analyzed,
@@ -1874,7 +2065,7 @@ export function recoverInterruptedV7Runs(db: DatabaseSync): {
     throw err;
   }
 
-  return { recoveredRuns: orphanedRuns.length, resetWorkItems };
+  return { recoveredRuns, resetWorkItems };
 }
 
 export function startV7SyncAndScanAsync(

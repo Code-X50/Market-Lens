@@ -181,6 +181,7 @@ export interface V7RiskCalculation {
   maxAllowedEntryPrice?: number | null;
   atrAboveTrigger?: number | null;
   atrAboveEma21?: number | null;
+  priorCompletedDailyEma21?: number | null;
   riskValid: boolean;
   riskNotes: string[];
 }
@@ -246,6 +247,11 @@ export interface V7MarketContextInput {
 
 export interface V7SectorContextInput {
   sectorName: string | null;
+  sectorIndexSymbol?: string | null;
+  hasValidMappedIndex?: boolean;
+  alignedSessions20d?: number | null;
+  sectorReturn20dPct?: number | null;
+  benchmarkReturn20dPct?: number | null;
   sectorOutperforming20d: boolean | null;
   sectorRelativeReturn20dPct?: number | null;
   asOf: string | null;

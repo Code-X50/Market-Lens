@@ -345,14 +345,23 @@ export interface V7BreadthSummary {
   coverageNotice: string | null;
   advances: number;
   declines: number;
+  unchanged?: number;
+  missingPriceCount?: number;
   pctAboveEma21: number | null;
   pctAboveSma50: number | null;
   pctAboveSma200: number | null;
+  metricDenominators?: {
+    ema21: number;
+    sma50: number;
+    sma200: number;
+    dailyChange: number;
+  };
   sectorRanking: Array<{
     sector: string;
     symbolsInUniverse: number;
     watchEligible: number;
-    avgTrendStrength: number;
+    avgTrendStrength: number | null;
+    avgTrendStrengthBasis?: 'WATCH_ELIGIBLE_ONLY';
     advances: number;
   }>;
 }
@@ -507,7 +516,10 @@ export interface V7CoverageResponse {
 
 export interface V7StorageHealth {
   backend: 'sqlite' | 'postgres';
-  status: 'HEALTHY' | 'DEGRADED' | 'ERROR';
+  status: 'HEALTHY' | 'DEGRADED' | 'MISCONFIGURED' | 'ERROR';
+  connected?: boolean;
+  restartTested?: boolean;
+  durableStorageVerified?: boolean;
   schemaVersion: number;
   persistenceVerified: boolean;
   liveEntryDeliveryEnabled: boolean;
@@ -517,6 +529,8 @@ export interface V7StorageHealth {
   postgresConfigured?: boolean;
   postgresUrlRedacted: string | null;
   postgresConnected: boolean | null;
+  postgresRuntimeStatus?: 'UNSUPPORTED_FAIL_CLOSED' | 'UNVERIFIED';
+  backupRestoreGuidance?: string;
   warnings: string[];
   checkedAt: string;
 }
@@ -525,6 +539,9 @@ export interface V7MembershipAuditSummary {
   universeId: string;
   activeMembershipCount: number;
   expectedBounds: { min: number; max: number } | null;
+  isVerifiedOfficialImport?: boolean;
+  snapshotKind?: 'OFFICIAL_PROMOTED' | 'FROZEN_RUNTIME' | 'REJECTED' | 'NONE';
+  verificationNotice?: string | null;
   lastSnapshot: {
     snapshotId: string;
     validationStatus: string;

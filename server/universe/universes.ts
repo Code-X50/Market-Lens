@@ -854,34 +854,6 @@ export function freezeUniverseMembershipSnapshot(
 } {
   const normId = universeId.trim().toUpperCase();
   const memberIds = getUniverseInstrumentIds(db, normId);
-  const activeSnap = db
-    .prepare(
-      `SELECT snapshot_id, source, effective_date, accepted_count
-       FROM universe_membership_snapshots
-       WHERE universe_id = ? AND is_active = 1 AND validation_status = 'PROMOTED'
-       ORDER BY created_at DESC LIMIT 1`
-    )
-    .get(normId) as
-    | { snapshot_id: string; source: string; effective_date: string; accepted_count: number }
-    | undefined;
-
-  if (activeSnap && activeSnap.accepted_count === memberIds.length && memberIds.length > 0) {
-    return {
-      snapshotId: activeSnap.snapshot_id,
-      universeId: normId,
-      memberIds,
-      source: activeSnap.source,
-      effectiveDate: activeSnap.effective_date,
-    };
-  }
-
-  const now = new Date().toISOString();
-  const effectiveDate = now.slice(0, 10);
-  const uniMeta = db
-    .prepare(`SELECT source FROM stock_universes WHERE id = ?`)
-    .get(normId) as { source: string } | undefined;
-  const source = uniMeta?.source ?? 'RUNTIME_MEMBERSHIP';
-  const snapshotId = `msnap_rt_${normId.toLowerCase()}_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
 
   const instMap = new Map<
     string,
@@ -900,6 +872,89 @@ export function freezeUniverseMembershipSnapshot(
     instMap.set(r.id.toUpperCase(), r);
   }
 
+  const fingerprintCurrent = (ids: string[]): string => {
+    const tokens = ids
+      .map((id) => {
+        const key = id.toUpperCase();
+        const meta = instMap.get(key);
+        const sym = (meta?.symbol ?? (id.includes(':') ? id.split(':')[1] : id)).trim().toUpperCase();
+        const series = (meta?.series ?? 'EQ').trim().toUpperCase();
+        const isin = (meta?.isin ?? '').trim().toUpperCase();
+        return `${key}|${sym}|${series}|${isin}`;
+      })
+      .sort();
+    return crypto.createHash('sha256').update(tokens.join('\n')).digest('hex');
+  };
+
+  const fingerprintSnapshot = (snapshotId: string): string => {
+    const rows = db
+      .prepare(
+        `SELECT instrument_id, canonical_symbol, series, isin
+         FROM universe_membership_snapshot_rows
+         WHERE snapshot_id = ? AND disposition = 'ACCEPTED' AND instrument_id IS NOT NULL`
+      )
+      .all(snapshotId) as Array<{
+      instrument_id: string;
+      canonical_symbol: string;
+      series: string | null;
+      isin: string | null;
+    }>;
+    const tokens = rows
+      .map((r) => {
+        const key = String(r.instrument_id).trim().toUpperCase();
+        const sym = String(r.canonical_symbol ?? '').trim().toUpperCase();
+        const series = String(r.series ?? 'EQ').trim().toUpperCase();
+        const isin = String(r.isin ?? '').trim().toUpperCase();
+        return `${key}|${sym}|${series}|${isin}`;
+      })
+      .sort();
+    return crypto.createHash('sha256').update(tokens.join('\n')).digest('hex');
+  };
+
+  const currentFp = fingerprintCurrent(memberIds);
+
+  // Check active official PROMOTED snapshot first, then latest FROZEN_RUNTIME snapshot.
+  // Never reuse by count alone: require exact constituent identity (instrumentId, symbol, series, ISIN) match!
+  const candidateSnaps = db
+    .prepare(
+      `SELECT snapshot_id, source, effective_date, accepted_count, validation_status
+       FROM universe_membership_snapshots
+       WHERE universe_id = ?
+         AND ((is_active = 1 AND validation_status = 'PROMOTED') OR validation_status = 'FROZEN_RUNTIME')
+       ORDER BY CASE validation_status WHEN 'PROMOTED' THEN 0 ELSE 1 END ASC, created_at DESC
+       LIMIT 3`
+    )
+    .all(normId) as Array<{
+    snapshot_id: string;
+    source: string;
+    effective_date: string;
+    accepted_count: number;
+    validation_status: string;
+  }>;
+
+  if (memberIds.length > 0) {
+    for (const snap of candidateSnaps) {
+      if (snap.accepted_count !== memberIds.length) continue;
+      if (fingerprintSnapshot(snap.snapshot_id) === currentFp) {
+        return {
+          snapshotId: snap.snapshot_id,
+          universeId: normId,
+          memberIds,
+          source: snap.source,
+          effectiveDate: snap.effective_date,
+        };
+      }
+    }
+  }
+
+  const now = new Date().toISOString();
+  const effectiveDate = now.slice(0, 10);
+  const uniMeta = db
+    .prepare(`SELECT source FROM stock_universes WHERE id = ?`)
+    .get(normId) as { source: string } | undefined;
+  const source = uniMeta?.source ?? 'RUNTIME_MEMBERSHIP';
+  const snapshotId = `msnap_rt_${normId.toLowerCase()}_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
+
   db.exec('BEGIN IMMEDIATE');
   try {
     db.prepare(
@@ -908,7 +963,7 @@ export function freezeUniverseMembershipSnapshot(
         accepted_count, excluded_count, duplicate_count, renamed_count,
         unmapped_count, suspended_count, validation_status, validation_notes,
         raw_csv_sha256, is_active, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, 0, 0, 0, 0, 0, 'FROZEN_RUNTIME', ?, NULL, 0, ?)`
+      ) VALUES (?, ?, ?, ?, ?, ?, 0, 0, 0, 0, 0, 'FROZEN_RUNTIME', ?, ?, 0, ?)`
     ).run(
       snapshotId,
       normId,
@@ -916,7 +971,8 @@ export function freezeUniverseMembershipSnapshot(
       effectiveDate,
       memberIds.length,
       memberIds.length,
-      `Frozen runtime membership snapshot for scan run (${memberIds.length} active members).`,
+      `Frozen runtime membership snapshot (unverified runtime copy; ${memberIds.length} active members).`,
+      currentFp,
       now
     );
 
@@ -965,6 +1021,9 @@ export interface MembershipAuditSummary {
   universeId: string;
   activeMembershipCount: number;
   expectedBounds: { min: number; max: number } | null;
+  isVerifiedOfficialImport: boolean;
+  snapshotKind: 'OFFICIAL_PROMOTED' | 'FROZEN_RUNTIME' | 'REJECTED' | 'NONE';
+  verificationNotice: string | null;
   lastSnapshot: {
     snapshotId: string;
     source: string;
@@ -1025,10 +1084,32 @@ export function getMembershipAuditSummary(
     }));
   }
 
+  const rawStatus = snap?.validation_status ? String(snap.validation_status).toUpperCase() : null;
+  const isVerifiedOfficialImport = rawStatus === 'PROMOTED' && Number(snap?.is_active ?? 0) === 1;
+  const snapshotKind: MembershipAuditSummary['snapshotKind'] =
+    rawStatus === 'PROMOTED'
+      ? 'OFFICIAL_PROMOTED'
+      : rawStatus === 'FROZEN_RUNTIME'
+        ? 'FROZEN_RUNTIME'
+        : rawStatus === 'REJECTED'
+          ? 'REJECTED'
+          : 'NONE';
+
+  const verificationNotice = isVerifiedOfficialImport
+    ? null
+    : snapshotKind === 'FROZEN_RUNTIME'
+      ? 'Unverified runtime frozen copy (FROZEN_RUNTIME) — not a promoted official NSE constituent CSV import.'
+      : snapshotKind === 'REJECTED'
+        ? 'Latest official CSV import was REJECTED; retaining last known membership.'
+        : 'No promoted official constituent snapshot recorded for this universe.';
+
   return {
     universeId: normId,
     activeMembershipCount: meta.memberCount,
     expectedBounds: UNIVERSE_SIZE_BOUNDS[normId] ?? null,
+    isVerifiedOfficialImport,
+    snapshotKind,
+    verificationNotice,
     lastSnapshot: snap
       ? {
           snapshotId: String(snap.snapshot_id),

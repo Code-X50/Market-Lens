@@ -31,9 +31,9 @@ import {
   getNextScheduled30mSync,
   isNseTradingDay,
 } from './calendar.ts';
-import { isScanRunning, startMarketScanJob } from './scanner.ts';
-import { getSyncJob, isSyncRunning, startMarketSyncJob } from './sync.ts';
-import { runV7LocalScan, runV7SyncAndScan } from '../quant/v7/syncEngine.ts';
+import { isScanRunning } from './scanner.ts';
+import { isSyncRunning } from './sync.ts';
+import { isV7SyncRunning, runV7LocalScan, runV7SyncAndScan } from '../quant/v7/syncEngine.ts';
 
 const GLOBAL_AUTO_LOCK_KEY = 'AUTO_30M_CYCLE_LOCK';
 const DEFAULT_SCHEDULER_WORKER_ID = 'marketlens-scheduler-primary';
@@ -68,7 +68,7 @@ export function getSchedulerBacklogCount(db: DatabaseSync): number {
          FROM v7_scan_work_items w
          JOIN v7_scan_runs r ON r.run_id = w.run_id
          WHERE r.status IN ('PENDING', 'RUNNING', 'PARTIAL')
-           AND w.state IN ('PENDING', 'RETRY_DUE')`
+           AND w.state IN ('PENDING', 'AWAITING_DATA', 'RETRY_SCHEDULED', 'RETRY_DUE')`
       )
       .get() as { c: number } | undefined;
     return Number(row?.c ?? 0);
@@ -256,6 +256,8 @@ export async function runAutomated30mCycle(options?: {
   now?: Date;
   force?: boolean;
   skipSync?: boolean;
+  skipMembershipRefresh?: boolean;
+  skipBenchmarks?: boolean;
 }): Promise<AutomatedCycleResult> {
   const db = options?.db ?? getDb();
   const cfg = getAutomationConfig();
@@ -288,22 +290,26 @@ export async function runAutomated30mCycle(options?: {
     configVersion,
   });
 
-  // Check if an idempotent completed scan already exists for this exact interval & universe
+  // Check if an idempotent completed V7 snapshot already exists for this exact 30m slot & universe
   if (!options?.force) {
-    const existingDone = db
+    const existingV7Done = db
       .prepare(
-        `SELECT id FROM scan_jobs
-         WHERE job_type = 'SCAN' AND idempotency_key = ? AND status = 'COMPLETED'
-         LIMIT 1`
+        `SELECT run_id FROM v7_scan_runs
+         WHERE universe_id = ?
+           AND target_candle = ?
+           AND is_complete_snapshot = 1
+           AND status = 'COMPLETED'
+         ORDER BY completed_at DESC LIMIT 1`
       )
-      .get(idempotencyKey) as { id: string } | undefined;
-    if (existingDone) {
+      .get(universeId, latestSlot.candleStart) as { run_id: string } | undefined;
+    if (existingV7Done) {
       return {
         skipped: true,
-        reason: `Interval ${latestSlot.candleStart} already completed for ${universeId}.`,
+        reason: `V7 interval ${latestSlot.candleStart} already completed for ${universeId}.`,
         universeId,
         idempotencyKey,
-        scanJobId: existingDone.id,
+        v7RunId: existingV7Done.run_id,
+        reusedV7RunId: existingV7Done.run_id,
         targetCandleStart: latestSlot.candleStart,
         candleSynced: true,
       };
@@ -312,13 +318,21 @@ export async function runAutomated30mCycle(options?: {
 
   // Acquire durable persistent lock (survives concurrent internal + external triggers)
   const cycleJobId = `auto_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
-  if (cycleBusy || isSyncRunning()) {
+  if (cycleBusy || isV7SyncRunning()) {
     missedIntervalsCount++;
+    const activeV7InProc = db
+      .prepare(
+        `SELECT run_id FROM v7_scan_runs
+         WHERE universe_id = ? AND status IN ('PENDING', 'RUNNING')
+         ORDER BY started_at DESC LIMIT 1`
+      )
+      .get(universeId) as { run_id: string } | undefined;
     return {
       skipped: true,
-      reason: '30m sync/scan cycle already active in this process.',
+      reason: 'V7 30m sync/scan cycle already active in this process.',
       universeId,
       idempotencyKey,
+      reusedV7RunId: activeV7InProc?.run_id,
       targetCandleStart: latestSlot.candleStart,
     };
   }
@@ -393,7 +407,7 @@ export async function runAutomated30mCycle(options?: {
   cycleBusy = true;
   try {
     // Daily lightweight official Nifty 500 membership verification (safe retention on failure)
-    if (universeId === 'NIFTY_500' && !options?.skipSync) {
+    if (universeId === 'NIFTY_500' && !options?.skipSync && !options?.skipMembershipRefresh) {
       try {
         await ensureVerifiedNifty500Universe(db, { maxAgeHours: 24, timeoutMs: 10_000 });
       } catch {
@@ -401,95 +415,72 @@ export async function runAutomated30mCycle(options?: {
       }
     }
 
-    let syncJobId: string | undefined;
-    if (!options?.skipSync && cfg.syncBeforeScan) {
-      const { job: syncJob } = await startMarketSyncJob(db, {
-        universeId,
-        syncMode,
-        idempotencyKey: `${idempotencyKey}:SYNC`,
-        lockKey: GLOBAL_AUTO_LOCK_KEY,
-        lockJobId: cycleJobId,
-        targetCandleStart: latestSlot.candleStart,
-      });
-      syncJobId = syncJob.id;
-
-      // Wait for sync job completion (max 9 min guard) while renewing lock lease
-      const started = Date.now();
-      while (Date.now() - started < 540_000) {
-        const current = getSyncJob(db, syncJob.id);
-        if (!current || (current.status !== 'RUNNING' && current.status !== 'PENDING')) break;
-        renewJobLock(db, GLOBAL_AUTO_LOCK_KEY, cycleJobId, cfg.lockLeaseMs);
-        await new Promise((r) => setTimeout(r, 1000));
-      }
-    }
-
-    const latestBench = db
-      .prepare(
-        `SELECT MAX(candle_start) as c FROM benchmark_market_candles WHERE symbol = 'NIFTY50' AND timeframe = '30m'`
-      )
-      .get() as { c: string | null } | undefined;
-
-    const candleSynced = Boolean(latestBench?.c && latestBench.c >= latestSlot.candleStart);
-
-    // Process B: Strictly local DB scan (0 external API calls)
-    const scanJob = await startMarketScanJob(db, {
-      universeId,
-      idempotencyKey,
-    });
-
-    // Run MarketLens V7 deterministic multi-timeframe pipeline (unified durable run)
+    // Unified MarketLens V7 deterministic multi-timeframe pipeline (single pass — zero legacy double-download!)
     let v7RunId: string | undefined;
-    try {
-      if (!options?.skipSync) {
-        const v7Sync = await runV7SyncAndScan(db, {
-          universeId,
-          mode: 'SCHEDULED_30M',
-        });
-        v7RunId = v7Sync.runId;
-      } else {
-        const localRes = runV7LocalScan(db, {
-          universeId,
-          now,
-          isCachedSnapshot: !candleSynced,
-          isHistoricalHydration: false,
-        });
-        v7RunId = localRes.scanId;
+    let v7CompletedCleanly = false;
+    let v7ErrorDetail: string | null = null;
+
+    if (!options?.skipSync) {
+      renewJobLock(db, GLOBAL_AUTO_LOCK_KEY, cycleJobId, cfg.lockLeaseMs);
+      const v7Sync = await runV7SyncAndScan(db, {
+        universeId,
+        mode: 'SCHEDULED_30M',
+        targetCandle: latestSlot.candleStart,
+        skipBenchmarks: options?.skipBenchmarks,
+        now,
+      });
+      v7RunId = v7Sync.runId;
+      // Success requires actual V7 completion for the finalized slot (NEVER NIFTY50 candle alone!)
+      v7CompletedCleanly =
+        v7Sync.isCompleteSnapshot &&
+        v7Sync.progress.status === 'COMPLETED' &&
+        v7Sync.progress.intraday30mFailed === 0 &&
+        v7Sync.progress.terminalErrorCount === 0;
+      if (!v7CompletedCleanly) {
+        v7ErrorDetail =
+          v7Sync.progress.message ||
+          `V7 scheduled run finished ${v7Sync.progress.status} (30mFailed=${v7Sync.progress.intraday30mFailed}, terminalErrors=${v7Sync.progress.terminalErrorCount}).`;
       }
-    } catch (v7Err) {
-      console.error('V7 post-sync evaluation error (non-fatal):', v7Err);
+    } else {
+      const localRes = runV7LocalScan(db, {
+        universeId,
+        now,
+        isCachedSnapshot: true,
+        isHistoricalHydration: false,
+      });
+      v7RunId = localRes.scanId;
+      v7CompletedCleanly = localRes.triggerEligibleCount > 0;
     }
 
     const nowIso = new Date().toISOString();
-    if (scanJob.status === 'COMPLETED' || scanJob.status === 'INCOMPLETE') {
+    if (v7CompletedCleanly && v7RunId) {
       db.prepare(
         `INSERT INTO app_settings (key, value, updated_at) VALUES ('last_published_snapshot_id', ?, ?)
          ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`
-      ).run(scanJob.id, nowIso);
+      ).run(v7RunId, nowIso);
     }
 
-    lastCycleMessage = candleSynced
-      ? `Synced & scanned ${universeId} for completed 30m slot ${latestSlot.startTimeIst}-${latestSlot.endTimeIst} IST.`
-      : `Scanned ${universeId} from local DB; upstream candle ${latestSlot.candleStart} delayed.`;
+    lastCycleMessage = v7CompletedCleanly
+      ? `Completed V7 scheduled sync & scan for ${universeId} (${latestSlot.startTimeIst}-${latestSlot.endTimeIst} IST, run ${v7RunId}).`
+      : `V7 scheduled scan for ${universeId} did not cleanly certify ${latestSlot.candleStart}: ${v7ErrorDetail ?? 'provider delayed or incomplete'}`;
 
     recordSchedulerHeartbeat(db, {
       nowIso,
       lastCycleCompletedAt: nowIso,
-      lastSuccessAt: candleSynced ? nowIso : null,
+      lastSuccessAt: v7CompletedCleanly ? nowIso : null,
       nextDueAt: getNextScheduled30mSync(now, cfg.publicationDelaySeconds, includeShort).scheduledAt,
-      lastStatus: candleSynced ? 'COMPLETED' : 'COMPLETED_DELAYED',
-      lastError: null,
-      details: { universeId, scanJobId: scanJob.id, v7RunId, candleSynced },
+      lastStatus: v7CompletedCleanly ? 'COMPLETED' : 'COMPLETED_DELAYED',
+      lastError: v7ErrorDetail,
+      details: { universeId, v7RunId, candleSynced: v7CompletedCleanly, targetCandle: latestSlot.candleStart },
     });
 
     return {
       universeId,
       idempotencyKey,
-      syncJobId,
-      scanJobId: scanJob.id,
       v7RunId,
       targetCandleStart: latestSlot.candleStart,
-      candleSynced,
-      providerDelayed: !candleSynced,
+      candleSynced: v7CompletedCleanly,
+      providerDelayed: !v7CompletedCleanly,
     };
   } catch (err) {
     const errIso = new Date().toISOString();
@@ -667,30 +658,46 @@ export function getSchedulerStatus(dbOverride?: DatabaseSync): SchedulerStatus {
         | undefined
     )?.value !== 'false';
 
-  const latestSync = db
-    .prepare(
-      `SELECT completed_at, started_at FROM scan_jobs
-       WHERE job_type = 'SYNC' AND timeframe = '30m'
-       ORDER BY started_at DESC LIMIT 1`
-    )
-    .get() as { completed_at: string | null; started_at: string } | undefined;
+  let latestPublishedV7: { run_id: string; published_at: string } | undefined;
+  try {
+    latestPublishedV7 = db
+      .prepare(
+        `SELECT run_id, published_at FROM v7_published_snapshots
+         ORDER BY published_at DESC LIMIT 1`
+      )
+      .get() as { run_id: string; published_at: string } | undefined;
+  } catch {
+    latestPublishedV7 = undefined;
+  }
 
-  const latestScan = db
+  const latestV7Run = db
     .prepare(
-      `SELECT id, completed_at, started_at FROM scan_jobs
-       WHERE job_type = 'SCAN' AND timeframe = '30m' AND status IN ('COMPLETED', 'INCOMPLETE')
-       ORDER BY started_at DESC LIMIT 1`
+      `SELECT run_id, completed_at, started_at FROM v7_scan_runs
+       WHERE is_complete_snapshot = 1 AND status IN ('COMPLETED', 'COMPLETED_WITH_ERRORS')
+       ORDER BY completed_at DESC LIMIT 1`
     )
-    .get() as { id: string; completed_at: string | null; started_at: string } | undefined;
+    .get() as { run_id: string; completed_at: string | null; started_at: string } | undefined;
+
+  const latestLegacyScan =
+    !latestPublishedV7 && !latestV7Run
+      ? (db
+          .prepare(
+            `SELECT id, completed_at, started_at FROM scan_jobs
+             WHERE job_type = 'SCAN' AND status = 'COMPLETED'
+             ORDER BY completed_at DESC LIMIT 1`
+          )
+          .get() as { id: string; completed_at: string | null; started_at: string } | undefined)
+      : undefined;
 
   const activeLock = getActiveJobLock(db, GLOBAL_AUTO_LOCK_KEY);
-  const currentJobStatus: SchedulerStatus['currentJobStatus'] = isSyncRunning()
-    ? 'SYNCING'
-    : isScanRunning()
-      ? 'SCANNING'
-      : activeLock || cycleBusy
-        ? 'LOCKED'
-        : 'IDLE';
+  const currentJobStatus: SchedulerStatus['currentJobStatus'] =
+    isV7SyncRunning() || isSyncRunning()
+      ? 'SYNCING'
+      : isScanRunning()
+        ? 'SCANNING'
+        : activeLock || cycleBusy
+          ? 'LOCKED'
+          : 'IDLE';
 
   const persistedLast = (
     db.prepare(`SELECT value FROM app_settings WHERE key = 'last_scheduled_30m_candle'`).get() as
@@ -714,14 +721,14 @@ export function getSchedulerStatus(dbOverride?: DatabaseSync): SchedulerStatus {
     enabled: isAutoScanEnabled(db),
     mode: cfg.schedulerMode,
     universe: cfg.universe,
-    cycleBusy: cycleBusy || Boolean(activeLock),
+    cycleBusy: cycleBusy || Boolean(activeLock) || isV7SyncRunning(),
     timeframe: MARKET_CONFIG.timeframe,
     settlementDelayMinutes: Math.round(cfg.publicationDelaySeconds / 60),
     publicationDelaySeconds: cfg.publicationDelaySeconds,
     lastTriggeredCandleStart: persistedLast,
-    lastSyncAt: latestSync?.completed_at ?? latestSync?.started_at ?? null,
-    lastScanAt: latestScan?.completed_at ?? latestScan?.started_at ?? null,
-    lastPublishedSnapshotId: latestScan?.id ?? null,
+    lastSyncAt: latestV7Run?.completed_at ?? latestV7Run?.started_at ?? latestPublishedV7?.published_at ?? latestLegacyScan?.completed_at ?? null,
+    lastScanAt: latestPublishedV7?.published_at ?? latestV7Run?.completed_at ?? latestV7Run?.started_at ?? latestLegacyScan?.completed_at ?? null,
+    lastPublishedSnapshotId: latestPublishedV7?.run_id ?? latestV7Run?.run_id ?? latestLegacyScan?.id ?? null,
     currentJobStatus,
     missedIntervalsCount,
     startupReady,

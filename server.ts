@@ -5,6 +5,7 @@ import path from 'node:path';
 import { getAutomationConfig, MARKET_CONFIG } from './server/config/market.ts';
 import { V7_CONFIG } from './server/quant/v7/config.ts';
 import { closeDb, getDb } from './server/database/db.ts';
+import { recordServerBootForRestartVerification } from './server/database/storage.ts';
 import { releaseAllLocksForOwner } from './server/database/locks.ts';
 import { requestScanShutdown, waitForActiveScansToCheckpoint } from './server/jobs/scanner.ts';
 import {
@@ -28,6 +29,7 @@ import {
 
 async function startServer(): Promise<void> {
   const db = getDb();
+  recordServerBootForRestartVerification(db);
   syncStaticIndexMemberships(db);
   providerManager.hydrateTelemetryFromDb(db);
 

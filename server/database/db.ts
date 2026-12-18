@@ -638,6 +638,28 @@ function runSafeMigrations(db: DatabaseSync): void {
   ensureColumnExists(db, 'v7_setups', 'qualifying_paths_json', 'TEXT');
   ensureColumnExists(db, 'v7_setups', 'watch_only_incomplete', 'INTEGER NOT NULL DEFAULT 0');
 
+  // Additive V7.2 snapshot publication table & scan run adjustment_mode
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS v7_published_snapshots (
+      universe_id TEXT PRIMARY KEY,
+      published_run_id TEXT NOT NULL,
+      source_run_id TEXT NOT NULL,
+      membership_snapshot_id TEXT,
+      target_candle TEXT NOT NULL,
+      adjustment_mode TEXT NOT NULL DEFAULT 'TRADINGVIEW_ADJUSTED',
+      config_version INTEGER NOT NULL DEFAULT 1,
+      published_seq INTEGER NOT NULL DEFAULT 1,
+      source_started_at TEXT NOT NULL,
+      total_symbols INTEGER NOT NULL DEFAULT 0,
+      analyzed_count INTEGER NOT NULL DEFAULT 0,
+      blocked_count INTEGER NOT NULL DEFAULT 0,
+      watch_eligible_count INTEGER NOT NULL DEFAULT 0,
+      trigger_eligible_count INTEGER NOT NULL DEFAULT 0,
+      published_at TEXT NOT NULL
+    );
+  `);
+  ensureColumnExists(db, 'v7_scan_runs', 'adjustment_mode', "TEXT DEFAULT 'TRADINGVIEW_ADJUSTED'");
+
   // Record versioned migration markers idempotently
   const recordMig = db.prepare(
     `INSERT OR IGNORE INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)`
@@ -646,6 +668,7 @@ function runSafeMigrations(db: DatabaseSync): void {
   recordMig.run(1, 'v7_initial_tables', migNow);
   recordMig.run(2, 'v7_1_setup_lifecycle_and_outbox', migNow);
   recordMig.run(3, 'v7_1_membership_snapshots_and_durable_scan_runs', migNow);
+  recordMig.run(4, 'v7_2_atomic_published_snapshots', migNow);
 
   // Fix legacy daily scan_jobs that received an intraday default column value during earlier migration.
   db.prepare(`
@@ -688,7 +711,8 @@ export function getDbPath(): string {
   const cfg = resolveStorageConfig();
   if (cfg.backend === 'postgres') {
     throw new Error(
-      'DB_BACKEND=postgres is active; SQLite getDbPath() cannot be used as the primary database.'
+      'DB_BACKEND=postgres runtime repositories are unsupported/unverified on this server; refusing to fall back to an empty SQLite database. ' +
+        'Keep DB_BACKEND=sqlite for live operation and use scripts/migrate-sqlite-to-pg.ts to stage PostgreSQL cutover.'
     );
   }
   return cfg.sqlitePath ?? path.resolve('./data/marketlens.db');
@@ -705,58 +729,117 @@ export function getDb(): DatabaseSync {
 
   // Non-destructive migration: if default ./data/marketlens.db does not exist yet
   // while a legacy root ./marketlens.db exists, copy it cleanly so zero historical records are lost.
+  // If copy fails, preserve all originals, clean up only any incomplete destination file, and abort initialization.
   const legacyRootDb = path.resolve('./marketlens.db');
   if (!process.env.SQLITE_PATH && !fs.existsSync(dbPath) && fs.existsSync(legacyRootDb)) {
+    const createdDestFiles: string[] = [];
     try {
       fs.copyFileSync(legacyRootDb, dbPath);
+      createdDestFiles.push(dbPath);
       if (fs.existsSync(`${legacyRootDb}-wal`)) {
         fs.copyFileSync(`${legacyRootDb}-wal`, `${dbPath}-wal`);
+        createdDestFiles.push(`${dbPath}-wal`);
       }
       if (fs.existsSync(`${legacyRootDb}-shm`)) {
         fs.copyFileSync(`${legacyRootDb}-shm`, `${dbPath}-shm`);
+        createdDestFiles.push(`${dbPath}-shm`);
       }
-    } catch {
-      // Fall back to fresh DB if copy fails
+    } catch (copyErr) {
+      for (const partial of createdDestFiles) {
+        try {
+          if (fs.existsSync(partial)) fs.rmSync(partial, { force: true });
+        } catch {
+          // ignore cleanup failure on partial destination copy only
+        }
+      }
+      throw new Error(
+        `Failed to copy legacy SQLite database from ${path.basename(legacyRootDb)} to ${path.basename(dbPath)}; ` +
+          `all original files were preserved untouched. Manually back up the original database and restore before restarting. ` +
+          `Cause: ${copyErr instanceof Error ? copyErr.message : String(copyErr)}`
+      );
     }
   }
 
-  const initDb = (): DatabaseSync => {
-    const db = new DatabaseSync(dbPath);
+  const SQLITE_MAGIC = Buffer.from('SQLite format 3\0', 'utf8');
+  const formatCorruptionError = (detail: string): Error =>
+    new Error(
+      `SQLite integrity check failed for ${path.basename(dbPath)} (${detail}). ` +
+        `Initialization halted and all original files (.db, -wal, -shm) were preserved untouched. ` +
+        `Backup/Restore: copy the .db, -wal, and -shm files to a safe archive, then restore from your latest VACUUM INTO backup or run sqlite3 ".recover" on a copy before restarting.`
+    );
+
+  // Preflight existing file without opening read-write so SQLite itself never modifies or unlinks -wal/-shm on corrupt files
+  if (fs.existsSync(dbPath)) {
+    const stat = fs.statSync(dbPath);
+    if (stat.size > 0) {
+      if (stat.size < SQLITE_MAGIC.length) {
+        throw formatCorruptionError('file is truncated / not a SQLite database');
+      }
+      const fd = fs.openSync(dbPath, 'r');
+      const header = Buffer.alloc(SQLITE_MAGIC.length);
+      try {
+        fs.readSync(fd, header, 0, SQLITE_MAGIC.length, 0);
+      } finally {
+        fs.closeSync(fd);
+      }
+      if (!header.equals(SQLITE_MAGIC)) {
+        throw formatCorruptionError('file is not a database (invalid SQLite header)');
+      }
+
+      // Run read-only quick_check before any read-write open
+      let roDb: DatabaseSync | null = null;
+      try {
+        roDb = new DatabaseSync(dbPath, { readOnly: true });
+        const check = roDb.prepare('PRAGMA quick_check').get() as { quick_check?: string } | undefined;
+        if (check?.quick_check !== 'ok') {
+          throw new Error(`SQLite quick_check failed: ${check?.quick_check ?? 'unknown'}`);
+        }
+      } catch (roErr) {
+        const msg = roErr instanceof Error ? roErr.message : String(roErr);
+        if (/quick_check failed|malformed|not a database|SQLITE_CORRUPT|SQLITE_NOTADB/i.test(msg)) {
+          throw formatCorruptionError(msg);
+        }
+        throw roErr;
+      } finally {
+        if (roDb) {
+          try {
+            roDb.close();
+          } catch {
+            // ignore
+          }
+        }
+      }
+    }
+  }
+
+  let db: DatabaseSync | null = null;
+  try {
+    db = new DatabaseSync(dbPath);
     db.exec('PRAGMA busy_timeout = 5000;');
     const check = db.prepare('PRAGMA quick_check').get() as { quick_check?: string } | undefined;
     if (check?.quick_check !== 'ok') {
-      db.close();
       throw new Error(`SQLite quick_check failed: ${check?.quick_check ?? 'unknown'}`);
     }
     db.exec('PRAGMA synchronous = FULL;');
     db.exec(SQLITE_SCHEMA_SQL);
     runSafeMigrations(db);
     seedDefaults(db);
-    return db;
-  };
-
-  let db: DatabaseSync;
-  try {
-    db = initDb();
   } catch (err) {
+    if (db) {
+      try {
+        db.close();
+      } catch {
+        // ignore close failure
+      }
+      db = null;
+    }
     const errMsg = err instanceof Error ? err.message : String(err);
     const isCorruption =
       /quick_check failed|malformed|not a database|SQLITE_CORRUPT|SQLITE_NOTADB/i.test(errMsg);
-    if (!isCorruption) {
-      throw err;
+    if (isCorruption) {
+      throw formatCorruptionError(errMsg);
     }
-    console.warn('Recovering from corrupted SQLite database at', dbPath, err);
-    for (const suffix of ['', '-wal', '-shm']) {
-      const f = `${dbPath}${suffix}`;
-      if (fs.existsSync(f)) {
-        try {
-          fs.rmSync(f, { force: true });
-        } catch {
-          // ignore
-        }
-      }
-    }
-    db = initDb();
+    throw err;
   }
 
   dbInstance = db;

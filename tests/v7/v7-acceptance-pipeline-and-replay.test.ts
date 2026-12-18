@@ -193,8 +193,8 @@ test('AT-04: Unified scheduler heartbeat & coordination, startup recovery, calen
     ).run(runId, nowIso, nowIso);
     db.prepare(
       `INSERT INTO v7_scan_work_items (run_id, instrument_id, symbol, scope_type, state, requested_timeframes_json, attempt_count, updated_at)
-       VALUES (?, 'NSE:DONE1', 'DONE1', 'UNIVERSE', 'COMPLETED', '["1d","30m"]', 1, ?),
-              (?, 'NSE:INFLIGHT1', 'INFLIGHT1', 'UNIVERSE', 'RUNNING', '["1d","30m"]', 1, ?),
+       VALUES (?, 'NSE:DONE1', 'DONE1', 'UNIVERSE', 'ANALYZED', '["1d","30m"]', 1, ?),
+              (?, 'NSE:INFLIGHT1', 'INFLIGHT1', 'UNIVERSE', 'IN_PROGRESS', '["1d","30m"]', 1, ?),
               (?, 'NSE:WAIT1', 'WAIT1', 'UNIVERSE', 'PENDING', '["1d","30m"]', 0, ?)`
     ).run(runId, nowIso, runId, nowIso, runId, nowIso);
 
@@ -222,7 +222,7 @@ test('AT-04: Unified scheduler heartbeat & coordination, startup recovery, calen
     assert.equal(cycleRes.skipped, true);
     assert.equal(cycleRes.reusedV7RunId, runId);
 
-    // Startup recovery moves orphaned RUNNING run -> PARTIAL, RUNNING item -> RETRY_DUE, preserves COMPLETED & PENDING
+    // Startup recovery moves orphaned RUNNING run -> PARTIAL, IN_PROGRESS item -> RETRY_SCHEDULED, preserves ANALYZED & PENDING
     const rec = recoverInterruptedV7Runs(db);
     assert.equal(rec.recoveredRuns, 1);
     assert.equal(rec.resetWorkItems, 1);
@@ -236,8 +236,8 @@ test('AT-04: Unified scheduler heartbeat & coordination, startup recovery, calen
     assert.deepEqual(
       items.map((r) => ({ symbol: r.symbol, state: r.state })),
       [
-        { symbol: 'DONE1', state: 'COMPLETED' },
-        { symbol: 'INFLIGHT1', state: 'RETRY_DUE' },
+        { symbol: 'DONE1', state: 'ANALYZED' },
+        { symbol: 'INFLIGHT1', state: 'RETRY_SCHEDULED' },
         { symbol: 'WAIT1', state: 'PENDING' },
       ]
     );

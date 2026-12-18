@@ -225,14 +225,14 @@ export const MarketScanner: React.FC<MarketScannerProps> = ({
               onChange={(e) => setSortBy(e.target.value)}
               className="w-full rounded border border-slate-700 bg-[#0B0F17] px-2.5 py-1.5 text-slate-200"
             >
-              <option value="SCORE">Opportunity Score</option>
-              <option value="TREND">Trend Strength</option>
+              <option value="SCORE">Opportunity Rank (0–100)</option>
+              <option value="TREND">Trend Rank (0–100)</option>
               <option value="SYMBOL">Symbol (A–Z)</option>
             </select>
           </div>
 
           <div>
-            <label className="block text-slate-400 mb-1">Min Opp. Score</label>
+            <label className="block text-slate-400 mb-1">Min Opp. Rank</label>
             <input
               type="number"
               min={0}

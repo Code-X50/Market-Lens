@@ -1,4 +1,5 @@
 import { MARKET_CONFIG, type Nse30mSlot } from '../config/market.ts';
+import { isDailyCandleFinalAt } from '../jobs/calendar.ts';
 import {
   formatIstSessionDate,
   matchNse1hSlotFromStartMs,
@@ -570,18 +571,7 @@ export class YahooFinanceProvider implements MarketDataProvider {
     const quote = result.indicators?.quote?.[0];
     if (!quote) return [];
 
-    const nowIstDate = toIstDateString(Math.floor(Date.now() / 1000));
-    const istHourMin = Number(
-      new Intl.DateTimeFormat('en-GB', {
-        timeZone: 'Asia/Kolkata',
-        hour: '2-digit',
-        minute: '2-digit',
-        hour12: false,
-      })
-        .format(new Date())
-        .replace(':', '')
-    );
-
+    const nowDate = new Date();
     const out: Array<{
       date: string;
       open: number;
@@ -617,7 +607,7 @@ export class YahooFinanceProvider implements MarketDataProvider {
       }
 
       const sessionDate = toIstDateString(ts);
-      if (sessionDate === nowIstDate && istHourMin < 1545) {
+      if (!isDailyCandleFinalAt(sessionDate, nowDate)) {
         continue;
       }
 
