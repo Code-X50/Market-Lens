@@ -129,12 +129,19 @@ export class ProviderManager {
       ): ProviderHealthStatus => {
         const t = dbTelem.get(p.id);
         const enabled = p.isEnabled();
+        const verified = Boolean(t?.last_success_at || t?.last_verified_candle);
         return {
           providerId: p.id,
           name: p.name,
           enabled,
           configured: enabled,
-          status: !enabled ? (requiresKey ? 'KEY_NOT_CONFIGURED' : 'DISABLED') : 'READY',
+          status: !enabled
+            ? requiresKey
+              ? 'KEY_NOT_CONFIGURED'
+              : 'DISABLED'
+            : verified
+              ? 'CONNECTION_VERIFIED'
+              : 'CONFIGURED_UNVERIFIED',
           quotaLimit,
           quotaRemaining: quotaLimit !== null ? Math.max(0, quotaLimit - Number(t?.requests_count ?? 0)) : null,
           latestAvailableSession: t?.last_verified_candle ? String(t.last_verified_candle) : null,
@@ -144,12 +151,16 @@ export class ProviderManager {
           last429At: t?.last_429_at ? String(t.last_429_at) : null,
           lastSuccessAt: t?.last_success_at ? String(t.last_success_at) : null,
           capabilities: p.capabilities,
-          message: enabled
-            ? `Daily-only adapter (isolated from 30M sync). ${p.capabilities.tierNote}`
-            : `Not configured. ${p.capabilities.tierNote}`,
+          message: !enabled
+            ? `Not configured. ${p.capabilities.tierNote}`
+            : verified
+              ? `Verified via live request (${String(t?.last_success_at ?? t?.last_verified_candle)}). ${p.capabilities.tierNote}`
+              : `Configured (unverified — no live request succeeded yet). ${p.capabilities.tierNote}`,
           checkedAt,
         };
       };
+
+      const bharatStockStatus = this.getBharatStockHonestStatus(checkedAt);
 
       const yStatus = this.yahoo.getCachedStatus();
       const dcStatus = this.datacedar.getCachedStatus();
@@ -174,6 +185,7 @@ export class ProviderManager {
         makeDailyCached(this.tejhq, 1000, false),
         makeDailyCached(this.eodhd, 20, true),
         makeDailyCached(this.alphaVantage, 25, true),
+        bharatStockStatus,
       ];
     }
 
@@ -185,10 +197,12 @@ export class ProviderManager {
       this.eodhd.checkHealthAndQuota(),
       this.alphaVantage.checkHealthAndQuota(),
     ]);
+    results.push(this.getBharatStockHonestStatus(new Date().toISOString()));
     if (db) {
       for (const r of results) {
         if (r.status === 'CONNECTION_VERIFIED') {
           this.recordProviderTelemetry(db, r.providerId, {
+            successDelta: 1,
             lastVerifiedCandle: r.latestAvailableSession ?? undefined,
             responseMs: r.avgResponseMs ?? undefined,
             authDisabled: false,
@@ -196,6 +210,7 @@ export class ProviderManager {
           });
         } else if (r.status === 'AUTHENTICATION_FAILED') {
           this.recordProviderTelemetry(db, r.providerId, {
+            failedDelta: 1,
             authDisabled: true,
             authDisabledReason: r.message,
             lastError: r.message,
@@ -204,6 +219,29 @@ export class ProviderManager {
       }
     }
     return results;
+  }
+
+  getBharatStockHonestStatus(checkedAt = new Date().toISOString()): ProviderHealthStatus {
+    const hasKey = Boolean(process.env.BHARATSTOCK_API_KEY?.trim());
+    return {
+      providerId: 'BHARATSTOCK',
+      name: 'BharatStock (Unconnected Adapter)',
+      enabled: false,
+      configured: hasKey,
+      status: 'UNCONNECTED',
+      quotaLimit: null,
+      quotaRemaining: null,
+      latestAvailableSession: null,
+      cooldownUntil: null,
+      requestsLastHour: 0,
+      avgResponseMs: null,
+      last429At: null,
+      lastSuccessAt: null,
+      message: hasKey
+        ? 'BHARATSTOCK_API_KEY is present, but no live BharatStock adapter is connected; excluded from sync routing.'
+        : 'Adapter not connected; excluded from sync routing.',
+      checkedAt,
+    };
   }
 
   getHourlyRequestSummary(): {
@@ -311,6 +349,27 @@ export class ProviderManager {
       authFlag,
       stats.authDisabledReason ?? null
     );
+
+    // Keep data_sources status honestly synchronized with live telemetry
+    try {
+      let dsStatus: string | null = null;
+      if (stats.authDisabled === true) dsStatus = 'AUTHENTICATION_FAILED';
+      else if ((stats.rateLimitDelta ?? 0) > 0) dsStatus = 'RATE_LIMITED';
+      else if ((stats.successDelta ?? 0) > 0) dsStatus = 'VERIFIED';
+      else if ((stats.failedDelta ?? 0) > 0) dsStatus = 'DEGRADED';
+
+      if (dsStatus) {
+        db.prepare(`
+          UPDATE data_sources
+          SET status = ?,
+              last_success_at = COALESCE(?, last_success_at),
+              last_error = ?
+          WHERE id = ?
+        `).run(dsStatus, succeededNow, stats.lastError ?? null, providerId);
+      }
+    } catch {
+      // ignore if data_sources row does not exist
+    }
   }
 
   /**

@@ -124,6 +124,51 @@ export function getSession30mSlotsForDate(
   return getNse30mSlotsForDate(dateStr, includeShortenedClosingCandle);
 }
 
+export interface Nse2hBucket {
+  bucketIndex: number;
+  sessionDate: string;
+  startTimeIst: string;
+  endTimeIst: string;
+  candleStart: string;
+  candleEnd: string;
+  startMs: number;
+  endMs: number;
+  durationMinutes: number;
+  isSessionPartial: boolean;
+}
+
+/**
+ * Canonical NSE 2H session buckets derived from the same NSE calendar (09:15-11:15, 11:15-13:15,
+ * 13:15-15:15, and optional 15:15-15:30 partial close; or custom special session windows).
+ */
+export function getSession2hBucketsForDate(
+  dateStr: string,
+  includeShortenedClosingCandle = MARKET_CONFIG.includeShortenedClosingCandle
+): Nse2hBucket[] {
+  const slots30m = getSession30mSlotsForDate(dateStr, includeShortenedClosingCandle);
+  if (slots30m.length === 0) return [];
+  const buckets: Nse2hBucket[] = [];
+  for (let i = 0; i < slots30m.length; i += 4) {
+    const group = slots30m.slice(i, i + 4);
+    const first = group[0];
+    const last = group[group.length - 1];
+    const durationMinutes = group.reduce((acc, s) => acc + s.durationMinutes, 0);
+    buckets.push({
+      bucketIndex: buckets.length,
+      sessionDate: dateStr,
+      startTimeIst: first.startTimeIst,
+      endTimeIst: last.endTimeIst,
+      candleStart: first.candleStart,
+      candleEnd: last.candleEnd,
+      startMs: first.startMs,
+      endMs: last.endMs,
+      durationMinutes,
+      isSessionPartial: durationMinutes < 120,
+    });
+  }
+  return buckets;
+}
+
 export function getIstNow(): { date: string; timeHHMM: string; dayOfWeek: number } {
   return getIstNowAt(new Date());
 }

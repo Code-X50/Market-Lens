@@ -641,7 +641,7 @@ export class IndianApiProvider implements MarketDataProvider {
       name: this.name,
       enabled: true,
       configured: true,
-      status: this.lastSuccessAt ? 'CONNECTION_VERIFIED' : 'READY',
+      status: this.lastSuccessAt ? 'CONNECTION_VERIFIED' : 'CONFIGURED_UNVERIFIED',
       quotaLimit: 20,
       quotaRemaining: Math.max(0, 20 - this.minuteTimestamps.length),
       latestAvailableSession: this.lastVerifiedCandle,
@@ -655,7 +655,7 @@ export class IndianApiProvider implements MarketDataProvider {
       capabilities: this.capabilities,
       message: this.lastSuccessAt
         ? `Connected (${this.lastSuccessAt}). ${this.capabilities.tierNote}`
-        : `Configured (unprobed). ${this.capabilities.tierNote}`,
+        : `Configured (unverified — no live probe succeeded yet). ${this.capabilities.tierNote}`,
       checkedAt,
     };
   }

@@ -667,13 +667,13 @@ test('Official Nifty Indices CSV parser deduplicates and syncOfficialNiftyUniver
     'Reliance Industries Ltd.,Oil Gas & Consumable Fuels,RELIANCE,EQ,INE002A01018',
     'Tata Consultancy Services Ltd.,Information Technology,TCS,EQ,INE467B01029',
   ];
-  for (let i = 1; i <= 22; i++) {
+  for (let i = 1; i <= 47; i++) {
     rows.push(`Sample Co ${i},Financial Services,SYM${String(i).padStart(2, '0')},EQ,INE000A01${String(i).padStart(3, '0')}`);
   }
   const sampleCsv = rows.join('\n');
 
   const parsed = parseNiftyIndicesConstituentCsv(sampleCsv);
-  assert.equal(parsed.length, 25);
+  assert.equal(parsed.length, 50);
   assert.equal(parsed[0].symbol, 'LT');
   assert.equal(parsed[0].companyName, 'Larsen & Toubro Ltd.');
 
@@ -693,12 +693,12 @@ test('Official Nifty Indices CSV parser deduplicates and syncOfficialNiftyUniver
     const res = await syncOfficialNiftyUniverses(db, { universeIds: ['NIFTY_50'] });
     assert.equal(res.results.length, 1);
     assert.equal(res.results[0].status, 'VERIFIED');
-    assert.equal(res.results[0].constituentCount, 25);
+    assert.equal(res.results[0].constituentCount, 50);
     assert.equal(res.results[0].staleRemoved, 1);
     const n50Members = db
       .prepare(`SELECT instrument_id FROM universe_memberships WHERE universe_id = 'NIFTY_50' ORDER BY instrument_id`)
       .all() as Array<{ instrument_id: string }>;
-    assert.equal(n50Members.length, 25);
+    assert.equal(n50Members.length, 50);
     assert.equal(n50Members.some((m) => m.instrument_id === 'NSE:STALECO'), false);
     assert.equal(n50Members.some((m) => m.instrument_id === 'NSE:RELIANCE'), true);
   } finally {

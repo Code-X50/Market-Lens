@@ -1,21 +1,36 @@
 /**
- * MarketLens V7 — Reproducible Offline Evaluation & Replay Harness (`npm run eval:v7`).
+ * MarketLens V7.1 — Reproducible Causal Evaluation & Replay Harness (`npm run eval:v7`).
  *
- * Runs:
- *  - Case B: Real NSE `ANANDRATHI` chronological replay (Dec 14–16 EOD + every 30M slot on Dec 17)
- *  - Case E: Reproducible V6 vs V7 held-out walk-forward comparison across synced eligible NSE symbols
- *    - Intraday 30M replay whenever a V7 PREPARING plan is active
- *    - Next-open execution, 0.10%/side slippage, 0.15% round-trip costs, stop-first intrabar ordering
- *    - Strictly empirical, zero synthetic fabrication.
+ * Supports CLI arguments:
+ *   --symbol <SYM>         Symbol to replay (default: ANANDRATHI)
+ *   --from <YYYY-MM-DD>    Start session date (inclusive)
+ *   --to <YYYY-MM-DD>      End session date (inclusive)
+ *   --as-of <ISO>          Single point-in-time causal evaluation timestamp
+ *   --anandrathi-dated     Verify exact NSE:ANANDRATHI 2026-12-14..2026-12-17 dated replay
+ *   --skip-case-e          Skip multi-symbol V6 vs V7 walk-forward comparison
+ *   --json                 Emit structured JSON output
+ *
+ * Strict guarantees:
+ *   - Common injected `now` clock passed to daily, weekly, benchmark, 2H aggregation, and V7 evaluator.
+ *   - Strictly causal slicing: future candles after `now` are never visible.
+ *   - `isReplayMode: true` everywhere: zero live alert emission.
+ *   - Zero synthetic fabrication: if real historical bars for dated verification are unavailable,
+ *     reports `UNVERIFIED` honestly with exact missing dates.
  */
 
+import { fileURLToPath } from 'url';
+import path from 'path';
 import { getDb } from '../server/database/db.ts';
 import type { BenchmarkCandle, DailyCandle, MarketCandle } from '../server/types.ts';
 import { V7_CONFIG } from '../server/quant/v7/config.ts';
 import { evaluateV7Symbol } from '../server/quant/v7/evaluator.ts';
-import type { V7SetupPlan } from '../server/quant/v7/types.ts';
+import type { V7SetupPlan, V7Status } from '../server/quant/v7/types.ts';
 import { evaluateV6StockDecision } from '../server/quant/v6/decisionEngine.ts';
-import { aggregate30mToNse2h, aggregateBenchmarkDailyToWeekly, aggregateDailyToWeekly } from '../server/quant/sessionMTF.ts';
+import {
+  aggregate30mToNse2h,
+  aggregateBenchmarkDailyToWeekly,
+  aggregateDailyToWeekly,
+} from '../server/quant/sessionMTF.ts';
 import { DEFAULT_OAT_PARAMS, evaluateOatMinervini } from '../server/quant/indicators/oatMinervini.ts';
 import { DEFAULT_LUXALGO_SR_PARAMS, evaluateLuxAlgoSR } from '../server/quant/indicators/luxalgoSR.ts';
 import {
@@ -25,6 +40,94 @@ import {
   evaluateVcpMinerviniV6,
 } from '../server/quant/indicators/v6Adapters.ts';
 import type { TimeframeFreshnessReport } from '../server/validation/freshness.ts';
+
+export const ANANDRATHI_DATED_SESSIONS = [
+  '2026-12-14',
+  '2026-12-15',
+  '2026-12-16',
+  '2026-12-17',
+] as const;
+
+export interface EvalCliOptions {
+  symbol: string;
+  from: string | null;
+  to: string | null;
+  asOf: string | null;
+  anandrathiDated: boolean;
+  skipCaseE: boolean;
+  json: boolean;
+}
+
+export function parseEvalCliArgs(argv: string[]): EvalCliOptions {
+  const opts: EvalCliOptions = {
+    symbol: 'ANANDRATHI',
+    from: null,
+    to: null,
+    asOf: null,
+    anandrathiDated: false,
+    skipCaseE: false,
+    json: false,
+  };
+
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg === '--symbol' && argv[i + 1]) {
+      opts.symbol = argv[++i].trim().toUpperCase().replace(/^NSE:/, '');
+    } else if (arg === '--from' && argv[i + 1]) {
+      opts.from = argv[++i].trim();
+    } else if (arg === '--to' && argv[i + 1]) {
+      opts.to = argv[++i].trim();
+    } else if (arg === '--as-of' && argv[i + 1]) {
+      opts.asOf = argv[++i].trim();
+    } else if (arg === '--anandrathi-dated') {
+      opts.anandrathiDated = true;
+    } else if (arg === '--skip-case-e') {
+      opts.skipCaseE = true;
+    } else if (arg === '--json') {
+      opts.json = true;
+    }
+  }
+
+  return opts;
+}
+
+export interface ReplayStepRecord {
+  timestamp: string;
+  sessionDate: string;
+  phase: 'EOD' | 'INTRADAY_30M' | 'AS_OF';
+  status: V7Status;
+  displayPrice: number | null;
+  mainPivot: number | null;
+  triggerPrice: number | null;
+  invalidationLevel: number | null;
+  maxAllowedEntryPrice: number | null;
+  riskValid: boolean;
+  riskRatio: number | null;
+  ce2hTrend: string;
+  oatState: string;
+  vcpInBreakout: boolean;
+  alertCandidatesCount: number;
+  setupLabel: string;
+  triggerLabel: string | null;
+  nextActionText: string;
+}
+
+export interface DatedReplayReport {
+  symbol: string;
+  instrumentId: string;
+  mode: 'ANANDRATHI_DATED' | 'DATE_RANGE' | 'AS_OF';
+  verificationStatus: 'VERIFIED' | 'UNVERIFIED';
+  unverifiedReason: string | null;
+  requiredSessions: string[];
+  presentDailySessions: string[];
+  missingDailySessions: string[];
+  finalSession30mBarCount: number;
+  dailyBarCount: number;
+  availableDailyRange: { first: string | null; last: string | null };
+  available30mRange: { first: string | null; last: string | null };
+  liveAlertsEmitted: number;
+  steps: ReplayStepRecord[];
+}
 
 function loadBench(db: ReturnType<typeof getDb>, symbol: string): BenchmarkCandle[] {
   const rows = db
@@ -115,6 +218,316 @@ function load30m(db: ReturnType<typeof getDb>, instrumentId: string): MarketCand
   }));
 }
 
+/**
+ * Pure, strictly causal single-symbol replay over provided real bars.
+ * Never fabricates missing candles and never emits live entry alerts.
+ */
+export function runCausalSymbolReplay(args: {
+  symbol: string;
+  instrumentId: string;
+  daily: DailyCandle[];
+  m30: MarketCandle[];
+  bench: BenchmarkCandle[];
+  requiredSessions?: readonly string[];
+  from?: string | null;
+  to?: string | null;
+  asOf?: string | null;
+  requireFinalSession30m?: boolean;
+}): DatedReplayReport {
+  const { symbol, instrumentId, daily, m30, bench } = args;
+  const availableDailyRange = {
+    first: daily[0]?.sessionDate ?? null,
+    last: daily[daily.length - 1]?.sessionDate ?? null,
+  };
+  const available30mRange = {
+    first: m30[0]?.sessionDate ?? null,
+    last: m30[m30.length - 1]?.sessionDate ?? null,
+  };
+
+  if (args.asOf) {
+    const asOfDate = new Date(args.asOf);
+    if (!Number.isFinite(asOfDate.getTime())) {
+      return {
+        symbol,
+        instrumentId,
+        mode: 'AS_OF',
+        verificationStatus: 'UNVERIFIED',
+        unverifiedReason: `Invalid --as-of timestamp: ${args.asOf}`,
+        requiredSessions: [],
+        presentDailySessions: [],
+        missingDailySessions: [],
+        finalSession30mBarCount: 0,
+        dailyBarCount: daily.length,
+        availableDailyRange,
+        available30mRange,
+        liveAlertsEmitted: 0,
+        steps: [],
+      };
+    }
+
+    const ev = evaluateV7Symbol({
+      symbol,
+      instrumentId,
+      candles1d: daily,
+      candles30m: m30,
+      benchmarkDaily: bench,
+      existingPlan: null,
+      now: asOfDate,
+      isReplayMode: true,
+    });
+
+    return {
+      symbol,
+      instrumentId,
+      mode: 'AS_OF',
+      verificationStatus: daily.length >= V7_CONFIG.requiredBars['1d'] ? 'VERIFIED' : 'UNVERIFIED',
+      unverifiedReason:
+        daily.length >= V7_CONFIG.requiredBars['1d']
+          ? null
+          : `Insufficient daily history (${daily.length} < ${V7_CONFIG.requiredBars['1d']}).`,
+      requiredSessions: [],
+      presentDailySessions: availableDailyRange.last ? [availableDailyRange.last] : [],
+      missingDailySessions: [],
+      finalSession30mBarCount: m30.length,
+      dailyBarCount: daily.length,
+      availableDailyRange,
+      available30mRange,
+      liveAlertsEmitted: ev.alertCandidates.length,
+      steps: [
+        {
+          timestamp: asOfDate.toISOString(),
+          sessionDate: asOfDate.toISOString().slice(0, 10),
+          phase: 'AS_OF',
+          status: ev.status,
+          displayPrice: ev.price.displayPrice,
+          mainPivot: ev.pivotResolution.mainPivot,
+          triggerPrice: ev.activePlan?.nextTriggerLevel ?? ev.risk.nextTrigger,
+          invalidationLevel: ev.activePlan?.invalidationLevel ?? ev.risk.invalidationLevel,
+          maxAllowedEntryPrice: ev.risk.maxAllowedEntryPrice ?? null,
+          riskValid: ev.risk.riskValid,
+          riskRatio: ev.risk.rewardToRisk,
+          ce2hTrend: ev.rawModules.ce2h.trendState ?? 'UNAVAILABLE',
+          oatState: ev.rawModules.oat.setupState ?? 'UNAVAILABLE',
+          vcpInBreakout: Boolean(ev.rawModules.vcp.metrics.inBreakout),
+          alertCandidatesCount: ev.alertCandidates.length,
+          setupLabel: ev.setupLabel,
+          triggerLabel: ev.triggerLabel,
+          nextActionText: ev.nextActionText,
+        },
+      ],
+    };
+  }
+
+  const dailyDateSet = new Set(daily.map((c) => c.sessionDate));
+  const mode: DatedReplayReport['mode'] = args.requiredSessions ? 'ANANDRATHI_DATED' : 'DATE_RANGE';
+
+  let sessions: string[];
+  if (args.requiredSessions && args.requiredSessions.length > 0) {
+    sessions = [...args.requiredSessions];
+  } else if (args.from || args.to) {
+    sessions = daily
+      .map((c) => c.sessionDate)
+      .filter((d) => (!args.from || d >= args.from) && (!args.to || d <= args.to));
+  } else {
+    sessions = daily.slice(-4).map((c) => c.sessionDate);
+  }
+
+  const presentDailySessions = sessions.filter((s) => dailyDateSet.has(s));
+  const missingDailySessions = sessions.filter((s) => !dailyDateSet.has(s));
+  const finalSession = sessions[sessions.length - 1] ?? null;
+  const finalSession30mBars = finalSession
+    ? m30.filter((c) => c.sessionDate === finalSession).sort((a, b) => a.candleStart.localeCompare(b.candleStart))
+    : [];
+
+  if (daily.length < V7_CONFIG.requiredBars['1d']) {
+    return {
+      symbol,
+      instrumentId,
+      mode,
+      verificationStatus: 'UNVERIFIED',
+      unverifiedReason: `${instrumentId} has only ${daily.length} daily bars (< required ${V7_CONFIG.requiredBars['1d']}). Real historical data must be synced first; no candles were fabricated.`,
+      requiredSessions: sessions,
+      presentDailySessions,
+      missingDailySessions,
+      finalSession30mBarCount: finalSession30mBars.length,
+      dailyBarCount: daily.length,
+      availableDailyRange,
+      available30mRange,
+      liveAlertsEmitted: 0,
+      steps: [],
+    };
+  }
+
+  if (missingDailySessions.length > 0) {
+    return {
+      symbol,
+      instrumentId,
+      mode,
+      verificationStatus: 'UNVERIFIED',
+      unverifiedReason: `Missing real daily bars for required session(s): ${missingDailySessions.join(', ')} (available daily range: ${availableDailyRange.first ?? 'none'}..${availableDailyRange.last ?? 'none'}). No candles were fabricated.`,
+      requiredSessions: sessions,
+      presentDailySessions,
+      missingDailySessions,
+      finalSession30mBarCount: finalSession30mBars.length,
+      dailyBarCount: daily.length,
+      availableDailyRange,
+      available30mRange,
+      liveAlertsEmitted: 0,
+      steps: [],
+    };
+  }
+
+  if (args.requireFinalSession30m && finalSession && finalSession30mBars.length === 0) {
+    return {
+      symbol,
+      instrumentId,
+      mode,
+      verificationStatus: 'UNVERIFIED',
+      unverifiedReason: `Missing real 30M intraday bars for final session ${finalSession} (available 30M range: ${available30mRange.first ?? 'none'}..${available30mRange.last ?? 'none'}). No candles were fabricated.`,
+      requiredSessions: sessions,
+      presentDailySessions,
+      missingDailySessions,
+      finalSession30mBarCount: 0,
+      dailyBarCount: daily.length,
+      availableDailyRange,
+      available30mRange,
+      liveAlertsEmitted: 0,
+      steps: [],
+    };
+  }
+
+  let plan: V7SetupPlan | null = null;
+  let liveAlertsEmitted = 0;
+  const steps: ReplayStepRecord[] = [];
+
+  for (let idx = 0; idx < sessions.length; idx++) {
+    const sess = sessions[idx];
+    const isFinalSession = idx === sessions.length - 1;
+
+    if (!isFinalSession) {
+      const now = new Date(`${sess}T15:35:00+05:30`);
+      const ev = evaluateV7Symbol({
+        symbol,
+        instrumentId,
+        candles1d: daily,
+        candles30m: m30,
+        benchmarkDaily: bench,
+        existingPlan: plan,
+        now,
+        isReplayMode: true,
+      });
+      liveAlertsEmitted += ev.alertCandidates.length;
+      plan = ev.activePlan && ev.activePlan.status === 'ACTIVE' ? ev.activePlan : null;
+      steps.push({
+        timestamp: now.toISOString(),
+        sessionDate: sess,
+        phase: 'EOD',
+        status: ev.status,
+        displayPrice: ev.price.displayPrice,
+        mainPivot: ev.pivotResolution.mainPivot,
+        triggerPrice: ev.activePlan?.nextTriggerLevel ?? ev.risk.nextTrigger,
+        invalidationLevel: ev.activePlan?.invalidationLevel ?? ev.risk.invalidationLevel,
+        maxAllowedEntryPrice: ev.risk.maxAllowedEntryPrice ?? null,
+        riskValid: ev.risk.riskValid,
+        riskRatio: ev.risk.rewardToRisk,
+        ce2hTrend: ev.rawModules.ce2h.trendState ?? 'UNAVAILABLE',
+        oatState: ev.rawModules.oat.setupState ?? 'UNAVAILABLE',
+        vcpInBreakout: Boolean(ev.rawModules.vcp.metrics.inBreakout),
+        alertCandidatesCount: ev.alertCandidates.length,
+        setupLabel: ev.setupLabel,
+        triggerLabel: ev.triggerLabel,
+        nextActionText: ev.nextActionText,
+      });
+    } else if (finalSession30mBars.length > 0) {
+      for (const bar of finalSession30mBars) {
+        const slotNow = new Date(bar.candleEnd ?? bar.candleStart);
+        const ev = evaluateV7Symbol({
+          symbol,
+          instrumentId,
+          candles1d: daily,
+          candles30m: m30,
+          benchmarkDaily: bench,
+          existingPlan: plan,
+          now: slotNow,
+          isReplayMode: true,
+        });
+        liveAlertsEmitted += ev.alertCandidates.length;
+        plan = ev.activePlan && ev.activePlan.status === 'ACTIVE' ? ev.activePlan : null;
+        steps.push({
+          timestamp: slotNow.toISOString(),
+          sessionDate: sess,
+          phase: 'INTRADAY_30M',
+          status: ev.status,
+          displayPrice: bar.close,
+          mainPivot: ev.pivotResolution.mainPivot,
+          triggerPrice: ev.activePlan?.nextTriggerLevel ?? ev.risk.nextTrigger,
+          invalidationLevel: ev.activePlan?.invalidationLevel ?? ev.risk.invalidationLevel,
+          maxAllowedEntryPrice: ev.risk.maxAllowedEntryPrice ?? null,
+          riskValid: ev.risk.riskValid,
+          riskRatio: ev.risk.rewardToRisk,
+          ce2hTrend: ev.rawModules.ce2h.trendState ?? 'UNAVAILABLE',
+          oatState: ev.rawModules.oat.setupState ?? 'UNAVAILABLE',
+          vcpInBreakout: Boolean(ev.rawModules.vcp.metrics.inBreakout),
+          alertCandidatesCount: ev.alertCandidates.length,
+          setupLabel: ev.setupLabel,
+          triggerLabel: ev.triggerLabel,
+          nextActionText: ev.nextActionText,
+        });
+      }
+    } else {
+      const now = new Date(`${sess}T15:35:00+05:30`);
+      const ev = evaluateV7Symbol({
+        symbol,
+        instrumentId,
+        candles1d: daily,
+        candles30m: m30,
+        benchmarkDaily: bench,
+        existingPlan: plan,
+        now,
+        isReplayMode: true,
+      });
+      liveAlertsEmitted += ev.alertCandidates.length;
+      steps.push({
+        timestamp: now.toISOString(),
+        sessionDate: sess,
+        phase: 'EOD',
+        status: ev.status,
+        displayPrice: ev.price.displayPrice,
+        mainPivot: ev.pivotResolution.mainPivot,
+        triggerPrice: ev.activePlan?.nextTriggerLevel ?? ev.risk.nextTrigger,
+        invalidationLevel: ev.activePlan?.invalidationLevel ?? ev.risk.invalidationLevel,
+        maxAllowedEntryPrice: ev.risk.maxAllowedEntryPrice ?? null,
+        riskValid: ev.risk.riskValid,
+        riskRatio: ev.risk.rewardToRisk,
+        ce2hTrend: ev.rawModules.ce2h.trendState ?? 'UNAVAILABLE',
+        oatState: ev.rawModules.oat.setupState ?? 'UNAVAILABLE',
+        vcpInBreakout: Boolean(ev.rawModules.vcp.metrics.inBreakout),
+        alertCandidatesCount: ev.alertCandidates.length,
+        setupLabel: ev.setupLabel,
+        triggerLabel: ev.triggerLabel,
+        nextActionText: ev.nextActionText,
+      });
+    }
+  }
+
+  return {
+    symbol,
+    instrumentId,
+    mode,
+    verificationStatus: 'VERIFIED',
+    unverifiedReason: null,
+    requiredSessions: sessions,
+    presentDailySessions,
+    missingDailySessions: [],
+    finalSession30mBarCount: finalSession30mBars.length,
+    dailyBarCount: daily.length,
+    availableDailyRange,
+    available30mRange,
+    liveAlertsEmitted,
+    steps,
+  };
+}
+
 interface SimTrade {
   engine: 'V6' | 'V7';
   symbol: string;
@@ -164,7 +577,6 @@ function simulateTrade(args: {
       exitReason = 'STOP_LOSS';
       break;
     }
-    // Take partial/full profit at 2R if hit
     const target2r = entryPrice + risk * 2;
     if (bar.high >= target2r) {
       exitIdx = i;
@@ -219,88 +631,6 @@ function summarizeTrades(trades: SimTrade[]) {
   };
 }
 
-function runCaseB(db: ReturnType<typeof getDb>, bench: BenchmarkCandle[]) {
-  console.log('\n=== CASE B: Real NSE ANANDRATHI Chronological Replay ===');
-  const daily = loadDaily(db, 'NSE:ANANDRATHI');
-  const m30 = load30m(db, 'NSE:ANANDRATHI');
-  if (daily.length < V7_CONFIG.requiredBars['1d']) {
-    console.log(
-      `ANANDRATHI daily bars: ${daily.length} (< required ${V7_CONFIG.requiredBars['1d']}). Backfill ANANDRATHI first.`
-    );
-    return;
-  }
-
-  // Pick the last 4 available sessions (ideally Dec 14–17 or latest 4 trading sessions)
-  const sessions = daily.slice(-4).map((c) => c.sessionDate);
-  let plan: V7SetupPlan | null = null;
-
-  for (let idx = 0; idx < sessions.length; idx++) {
-    const sess = sessions[idx];
-    const isFinalSession = idx === sessions.length - 1;
-
-    if (!isFinalSession) {
-      const now = new Date(`${sess}T15:35:00+05:30`);
-      const ev = evaluateV7Symbol({
-        symbol: 'ANANDRATHI',
-        instrumentId: 'NSE:ANANDRATHI',
-        candles1d: daily,
-        candles30m: m30,
-        benchmarkDaily: bench,
-        existingPlan: plan,
-        now,
-        isReplayMode: true,
-      });
-      plan = ev.activePlan && ev.activePlan.status === 'ACTIVE' ? ev.activePlan : null;
-      console.log(
-        `[EOD ${sess}] status=${ev.status} | price=₹${ev.price.displayPrice?.toFixed(2) ?? '—'} | OAT=${ev.rawModules.oat.setupState} (${ev.rawModules.oat.metrics.trendScore}/8) | VCP inBreakout=${ev.rawModules.vcp.metrics.inBreakout} (pivot=₹${ev.rawModules.vcp.metrics.pivotResistance ?? '—'}) | 2H CE=${ev.rawModules.ce2h.trendState} | MainPivot=₹${ev.pivotResolution.mainPivot?.toFixed(2) ?? '—'} | Next: ${ev.nextActionText}`
-      );
-    } else {
-      // Chronological 30M slot replay on final session
-      const sessionBars = m30.filter((c) => c.sessionDate === sess);
-      if (sessionBars.length === 0) {
-        const now = new Date(`${sess}T15:35:00+05:30`);
-        const ev = evaluateV7Symbol({
-          symbol: 'ANANDRATHI',
-          instrumentId: 'NSE:ANANDRATHI',
-          candles1d: daily,
-          candles30m: m30,
-          benchmarkDaily: bench,
-          existingPlan: plan,
-          now,
-          isReplayMode: true,
-        });
-        console.log(
-          `[EOD ${sess} (no 30M bars)] status=${ev.status} | price=₹${ev.price.displayPrice?.toFixed(2) ?? '—'} | ${ev.nextActionText}`
-        );
-      } else {
-        for (const bar of sessionBars) {
-          const slotNow = new Date(bar.candleEnd ?? bar.candleStart);
-          const ev = evaluateV7Symbol({
-            symbol: 'ANANDRATHI',
-            instrumentId: 'NSE:ANANDRATHI',
-            candles1d: daily,
-            candles30m: m30,
-            benchmarkDaily: bench,
-            existingPlan: plan,
-            now: slotNow,
-            isReplayMode: true,
-          });
-          plan = ev.activePlan && ev.activePlan.status === 'ACTIVE' ? ev.activePlan : null;
-          const istTime = new Intl.DateTimeFormat('en-IN', {
-            timeZone: 'Asia/Kolkata',
-            hour: '2-digit',
-            minute: '2-digit',
-            hour12: false,
-          }).format(slotNow);
-          console.log(
-            `[${sess} ${istTime} IST] status=${ev.status} | 30M close=₹${bar.close.toFixed(2)} | 2H CE=${ev.rawModules.ce2h.trendState} | pivot=₹${ev.pivotResolution.mainPivot?.toFixed(2) ?? '—'} | ${ev.triggerLabel ?? ev.setupLabel}`
-          );
-        }
-      }
-    }
-  }
-}
-
 function makeFreshOk(tf: '1d' | '1w' | '2h' | '30m', bars: number, ts: string): TimeframeFreshnessReport {
   return {
     timeframe: tf,
@@ -326,7 +656,6 @@ function makeFreshOk(tf: '1d' | '1w' | '2h' | '30m', bars: number, ts: string): 
 }
 
 function runCaseE(db: ReturnType<typeof getDb>, bench: BenchmarkCandle[]) {
-  console.log('\n=== CASE E: Reproducible V6 vs V7 Held-Out Comparison ===');
   const rows = db
     .prepare(
       `SELECT d.instrument_id, d.symbol, COUNT(*) as d_count
@@ -339,8 +668,15 @@ function runCaseE(db: ReturnType<typeof getDb>, bench: BenchmarkCandle[]) {
     .all(V7_CONFIG.requiredBars['1d']) as Array<{ instrument_id: string; symbol: string; d_count: number }>;
 
   if (rows.length === 0) {
-    console.log('No eligible symbols with >= 260 daily bars in DB. Run backfill first.');
-    return;
+    return {
+      evaluatedSymbols: 0,
+      v7PreparingCount: 0,
+      v7EarlyEntryCount: 0,
+      v6BuyCount: 0,
+      v6Summary: summarizeTrades([]),
+      v7Summary: summarizeTrades([]),
+      note: 'No eligible symbols with >= 260 daily bars in DB. Run backfill first.',
+    };
   }
 
   const v6Trades: SimTrade[] = [];
@@ -350,7 +686,6 @@ function runCaseE(db: ReturnType<typeof getDb>, bench: BenchmarkCandle[]) {
   let v6BuyCount = 0;
   let evaluatedSymbols = 0;
 
-  // Evaluate across the last 25 completed NSE sessions (leaving 10 sessions for forward outcome where available)
   for (const r of rows) {
     const daily = loadDaily(db, r.instrument_id);
     const m30 = load30m(db, r.instrument_id);
@@ -369,7 +704,6 @@ function runCaseE(db: ReturnType<typeof getDb>, bench: BenchmarkCandle[]) {
     for (let i = evalStartIdx; i <= evalEndIdx; i++) {
       const sess = daily[i].sessionDate;
 
-      // If V7 has an active PREPARING plan, replay every 30M candle of this session chronologically!
       if (activeV7Plan && activeV7Plan.status === 'ACTIVE' && i - lastV7EntryIdx > 5) {
         const dayBars30m = m30.filter((c) => c.sessionDate === sess);
         for (const bar of dayBars30m) {
@@ -406,7 +740,7 @@ function runCaseE(db: ReturnType<typeof getDb>, bench: BenchmarkCandle[]) {
         }
       }
 
-      // EOD evaluation for V7 (plan creation / maintenance)
+      // EOD evaluation with strictly causal injected clock
       const eodNow = new Date(`${sess}T15:35:00+05:30`);
       const evEod = evaluateV7Symbol({
         symbol: r.symbol,
@@ -425,14 +759,14 @@ function runCaseE(db: ReturnType<typeof getDb>, bench: BenchmarkCandle[]) {
         activeV7Plan = null;
       }
 
-      // EOD evaluation for V6 baseline on identical causal slice
+      // EOD evaluation for V6 baseline on identical causal slice with injected clock
       if (i - lastV6EntryIdx > 5) {
         const dSlice = daily.slice(0, i + 1);
         const bSlice = bench.filter((b) => b.sessionDate <= sess);
         const m30Slice = m30.filter((c) => c.sessionDate <= sess);
-        const wSlice = aggregateDailyToWeekly(dSlice);
-        const bwSlice = aggregateBenchmarkDailyToWeekly(bSlice);
-        const h2Slice = aggregate30mToNse2h(m30Slice).candles;
+        const wSlice = aggregateDailyToWeekly(dSlice, { now: eodNow });
+        const bwSlice = aggregateBenchmarkDailyToWeekly(bSlice, { now: eodNow });
+        const h2Slice = aggregate30mToNse2h(m30Slice, { nowMs: eodNow.getTime() }).candles;
 
         const dsp = evaluateDailySwingProV6(dSlice, { timeframe: '1d', mode: 'EXACT_SOURCE', deliveryOnly: true });
         const oat = evaluateOatMinervini(
@@ -442,10 +776,24 @@ function runCaseE(db: ReturnType<typeof getDb>, bench: BenchmarkCandle[]) {
           { mode: 'EXACT_SOURCE', expectedTimeframe: '1d' }
         );
         const vcp = evaluateVcpMinerviniV6(dSlice, { timeframe: '1d', mode: 'EXACT_SOURCE' });
-        const mrs = evaluateMansfieldRsV6(wSlice, bwSlice, { benchmarkSymbol: 'NIFTY500', smoothingLength: 52, timeframe: '1w', mode: 'EXACT_SOURCE' });
-        const sr2h = evaluateLuxAlgoSR(h2Slice, DEFAULT_LUXALGO_SR_PARAMS, { mode: 'ENHANCED_MULTI_TIMEFRAME', expectedTimeframe: '2h' });
-        const sr1d = evaluateLuxAlgoSR(dSlice, DEFAULT_LUXALGO_SR_PARAMS, { mode: 'ENHANCED_MULTI_TIMEFRAME', expectedTimeframe: '1d' });
-        const sr1w = evaluateLuxAlgoSR(wSlice, DEFAULT_LUXALGO_SR_PARAMS, { mode: 'ENHANCED_MULTI_TIMEFRAME', expectedTimeframe: '1w' });
+        const mrs = evaluateMansfieldRsV6(wSlice, bwSlice, {
+          benchmarkSymbol: 'NIFTY500',
+          smoothingLength: 52,
+          timeframe: '1w',
+          mode: 'EXACT_SOURCE',
+        });
+        const sr2h = evaluateLuxAlgoSR(h2Slice, DEFAULT_LUXALGO_SR_PARAMS, {
+          mode: 'ENHANCED_MULTI_TIMEFRAME',
+          expectedTimeframe: '2h',
+        });
+        const sr1d = evaluateLuxAlgoSR(dSlice, DEFAULT_LUXALGO_SR_PARAMS, {
+          mode: 'ENHANCED_MULTI_TIMEFRAME',
+          expectedTimeframe: '1d',
+        });
+        const sr1w = evaluateLuxAlgoSR(wSlice, DEFAULT_LUXALGO_SR_PARAMS, {
+          mode: 'ENHANCED_MULTI_TIMEFRAME',
+          expectedTimeframe: '1w',
+        });
         const ce2h = evaluateChandelierExitV6(h2Slice, { timeframe: '2h', mode: 'EXACT_SOURCE' });
 
         const latestD = dSlice[dSlice.length - 1];
@@ -511,26 +859,101 @@ function runCaseE(db: ReturnType<typeof getDb>, bench: BenchmarkCandle[]) {
     }
   }
 
-  console.log(`Eligible NSE symbols evaluated: ${evaluatedSymbols}`);
-  console.log(`V7 Preparing plans created: ${v7PreparingCount} | V7 30M Early Entries triggered: ${v7EarlyEntryCount}`);
-  console.log(`V6 Buy-class signals (BUY_READY / STRONG_BUY_BREAKOUT / PULLBACK_BUY): ${v6BuyCount}`);
-  console.log('V6 Summary (next-open fill, 0.10%/side slippage, 0.15% RT cost, stop-first):', summarizeTrades(v6Trades));
-  console.log('V7 Summary (next-open fill, 0.10%/side slippage, 0.15% RT cost, stop-first):', summarizeTrades(v7Trades));
+  return {
+    evaluatedSymbols,
+    v7PreparingCount,
+    v7EarlyEntryCount,
+    v6BuyCount,
+    v6Summary: summarizeTrades(v6Trades),
+    v7Summary: summarizeTrades(v7Trades),
+    note: null,
+  };
+}
+
+function formatReplayText(report: DatedReplayReport): string {
+  const lines: string[] = [];
+  lines.push(`\n=== CAUSAL REPLAY (${report.mode}): ${report.instrumentId} ===`);
+  lines.push(
+    `Verification Status: ${report.verificationStatus} | Daily bars: ${report.dailyBarCount} (${report.availableDailyRange.first ?? 'none'}..${report.availableDailyRange.last ?? 'none'}) | 30M range: ${report.available30mRange.first ?? 'none'}..${report.available30mRange.last ?? 'none'} | Live alerts emitted: ${report.liveAlertsEmitted}`
+  );
+  if (report.unverifiedReason) {
+    lines.push(`Reason: ${report.unverifiedReason}`);
+    return lines.join('\n');
+  }
+  for (const s of report.steps) {
+    lines.push(
+      `[${s.phase} ${s.timestamp}] status=${s.status} | price=₹${s.displayPrice?.toFixed(2) ?? '—'} | pivot=₹${s.mainPivot?.toFixed(2) ?? '—'} | trigger=₹${s.triggerPrice?.toFixed(2) ?? '—'} | maxEntry=₹${s.maxAllowedEntryPrice?.toFixed(2) ?? '—'} | riskValid=${s.riskValid} (RR=${s.riskRatio?.toFixed(2) ?? '—'}) | 2H CE=${s.ce2hTrend} | OAT=${s.oatState} | ${s.triggerLabel ?? s.setupLabel}`
+    );
+  }
+  return lines.join('\n');
 }
 
 function main() {
+  const opts = parseEvalCliArgs(process.argv.slice(2));
   const db = getDb();
   let bench = loadBench(db, 'NIFTY500');
   if (bench.length < V7_CONFIG.requiredBars['1d']) {
     bench = loadBench(db, 'NIFTY50');
   }
-  if (bench.length < V7_CONFIG.requiredBars['1d']) {
-    console.log(`Benchmark history incomplete (${bench.length} daily bars). Sync benchmarks first.`);
-    process.exit(0);
+
+  const symbol = opts.anandrathiDated ? 'ANANDRATHI' : opts.symbol;
+  const instrumentId = `NSE:${symbol}`;
+  const daily = loadDaily(db, instrumentId);
+  const m30 = load30m(db, instrumentId);
+
+  const replayReport = runCausalSymbolReplay({
+    symbol,
+    instrumentId,
+    daily,
+    m30,
+    bench,
+    requiredSessions: opts.anandrathiDated ? ANANDRATHI_DATED_SESSIONS : undefined,
+    from: opts.from,
+    to: opts.to,
+    asOf: opts.asOf,
+    requireFinalSession30m: opts.anandrathiDated,
+  });
+
+  const caseE = opts.skipCaseE
+    ? null
+    : bench.length < V7_CONFIG.requiredBars['1d']
+      ? {
+          evaluatedSymbols: 0,
+          v7PreparingCount: 0,
+          v7EarlyEntryCount: 0,
+          v6BuyCount: 0,
+          v6Summary: summarizeTrades([]),
+          v7Summary: summarizeTrades([]),
+          note: `Benchmark history incomplete (${bench.length} daily bars). Sync benchmarks first.`,
+        }
+      : runCaseE(db, bench);
+
+  if (opts.json) {
+    console.log(JSON.stringify({ options: opts, replay: replayReport, caseE }, null, 2));
+  } else {
+    console.log(formatReplayText(replayReport));
+    if (caseE) {
+      console.log('\n=== CASE E: Reproducible V6 vs V7 Held-Out Comparison ===');
+      if (caseE.note) {
+        console.log(caseE.note);
+      } else {
+        console.log(`Eligible NSE symbols evaluated: ${caseE.evaluatedSymbols}`);
+        console.log(
+          `V7 Preparing plans created: ${caseE.v7PreparingCount} | V7 30M Early Entries triggered: ${caseE.v7EarlyEntryCount}`
+        );
+        console.log(`V6 Buy-class signals: ${caseE.v6BuyCount}`);
+        console.log('V6 Summary:', caseE.v6Summary);
+        console.log('V7 Summary:', caseE.v7Summary);
+      }
+    }
   }
-  runCaseB(db, bench);
-  runCaseE(db, bench);
   process.exit(0);
 }
 
-main();
+const isDirectEntry =
+  typeof process.argv[1] === 'string' &&
+  path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
+
+if (isDirectEntry) {
+  main();
+}

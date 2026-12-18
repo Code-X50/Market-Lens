@@ -47,6 +47,8 @@ export interface ProviderHealthStatus {
   configured: boolean;
   status:
     | 'CONNECTION_VERIFIED'
+    | 'CONFIGURED_UNVERIFIED'
+    | 'UNCONNECTED'
     | 'READY'
     | 'DEGRADED'
     | 'RATE_LIMITED'

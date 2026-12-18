@@ -33,9 +33,10 @@ import {
 } from './calendar.ts';
 import { isScanRunning, startMarketScanJob } from './scanner.ts';
 import { getSyncJob, isSyncRunning, startMarketSyncJob } from './sync.ts';
-import { runV7LocalScan } from '../quant/v7/syncEngine.ts';
+import { runV7LocalScan, runV7SyncAndScan } from '../quant/v7/syncEngine.ts';
 
 const GLOBAL_AUTO_LOCK_KEY = 'AUTO_30M_CYCLE_LOCK';
+const DEFAULT_SCHEDULER_WORKER_ID = 'marketlens-scheduler-primary';
 
 let schedulerTimer: ReturnType<typeof setInterval> | null = null;
 let lastTriggeredCandleStart: string | null = null;
@@ -45,6 +46,136 @@ let missedIntervalsCount = 0;
 let startupReady = false;
 let lastCycleMessage: string | null = null;
 let lastHeartbeatAt: string | null = null;
+
+export interface SchedulerHeartbeatRecord {
+  workerId: string;
+  lastHeartbeatAt: string;
+  lastCycleStartedAt: string | null;
+  lastCycleCompletedAt: string | null;
+  lastSuccessAt: string | null;
+  nextDueAt: string | null;
+  backlogCount: number;
+  lastStatus: string;
+  lastError: string | null;
+  details: Record<string, unknown> | null;
+}
+
+export function getSchedulerBacklogCount(db: DatabaseSync): number {
+  try {
+    const row = db
+      .prepare(
+        `SELECT COUNT(*) as c
+         FROM v7_scan_work_items w
+         JOIN v7_scan_runs r ON r.run_id = w.run_id
+         WHERE r.status IN ('PENDING', 'RUNNING', 'PARTIAL')
+           AND w.state IN ('PENDING', 'RETRY_DUE')`
+      )
+      .get() as { c: number } | undefined;
+    return Number(row?.c ?? 0);
+  } catch {
+    return 0;
+  }
+}
+
+export function recordSchedulerHeartbeat(
+  db: DatabaseSync,
+  update: {
+    workerId?: string;
+    nowIso?: string;
+    lastCycleStartedAt?: string | null;
+    lastCycleCompletedAt?: string | null;
+    lastSuccessAt?: string | null;
+    nextDueAt?: string | null;
+    backlogCount?: number;
+    lastStatus: string;
+    lastError?: string | null;
+    details?: Record<string, unknown> | null;
+  }
+): SchedulerHeartbeatRecord {
+  const workerId = update.workerId ?? DEFAULT_SCHEDULER_WORKER_ID;
+  const nowIso = update.nowIso ?? new Date().toISOString();
+  const backlogCount = update.backlogCount ?? getSchedulerBacklogCount(db);
+  const detailsJson = update.details ? JSON.stringify(update.details) : null;
+
+  try {
+    db.prepare(`
+      INSERT INTO v7_scheduler_heartbeats (
+        worker_id, last_heartbeat_at, last_cycle_started_at, last_cycle_completed_at,
+        last_success_at, next_due_at, backlog_count, last_status, last_error, details_json
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(worker_id) DO UPDATE SET
+        last_heartbeat_at = excluded.last_heartbeat_at,
+        last_cycle_started_at = COALESCE(excluded.last_cycle_started_at, v7_scheduler_heartbeats.last_cycle_started_at),
+        last_cycle_completed_at = COALESCE(excluded.last_cycle_completed_at, v7_scheduler_heartbeats.last_cycle_completed_at),
+        last_success_at = COALESCE(excluded.last_success_at, v7_scheduler_heartbeats.last_success_at),
+        next_due_at = COALESCE(excluded.next_due_at, v7_scheduler_heartbeats.next_due_at),
+        backlog_count = excluded.backlog_count,
+        last_status = excluded.last_status,
+        last_error = excluded.last_error,
+        details_json = COALESCE(excluded.details_json, v7_scheduler_heartbeats.details_json)
+    `).run(
+      workerId,
+      nowIso,
+      update.lastCycleStartedAt ?? null,
+      update.lastCycleCompletedAt ?? null,
+      update.lastSuccessAt ?? null,
+      update.nextDueAt ?? null,
+      backlogCount,
+      update.lastStatus,
+      update.lastError ?? null,
+      detailsJson
+    );
+  } catch {
+    // Non-fatal if table does not exist in legacy test harness
+  }
+
+  return getLatestSchedulerHeartbeat(db, workerId) ?? {
+    workerId,
+    lastHeartbeatAt: nowIso,
+    lastCycleStartedAt: update.lastCycleStartedAt ?? null,
+    lastCycleCompletedAt: update.lastCycleCompletedAt ?? null,
+    lastSuccessAt: update.lastSuccessAt ?? null,
+    nextDueAt: update.nextDueAt ?? null,
+    backlogCount,
+    lastStatus: update.lastStatus,
+    lastError: update.lastError ?? null,
+    details: update.details ?? null,
+  };
+}
+
+export function getLatestSchedulerHeartbeat(
+  db: DatabaseSync,
+  workerId = DEFAULT_SCHEDULER_WORKER_ID
+): SchedulerHeartbeatRecord | null {
+  try {
+    const row = db
+      .prepare(`SELECT * FROM v7_scheduler_heartbeats WHERE worker_id = ?`)
+      .get(workerId) as Record<string, unknown> | undefined;
+    if (!row) return null;
+    let details: Record<string, unknown> | null = null;
+    if (typeof row.details_json === 'string' && row.details_json) {
+      try {
+        details = JSON.parse(row.details_json) as Record<string, unknown>;
+      } catch {
+        details = null;
+      }
+    }
+    return {
+      workerId: String(row.worker_id),
+      lastHeartbeatAt: String(row.last_heartbeat_at),
+      lastCycleStartedAt: row.last_cycle_started_at ? String(row.last_cycle_started_at) : null,
+      lastCycleCompletedAt: row.last_cycle_completed_at ? String(row.last_cycle_completed_at) : null,
+      lastSuccessAt: row.last_success_at ? String(row.last_success_at) : null,
+      nextDueAt: row.next_due_at ? String(row.next_due_at) : null,
+      backlogCount: Number(row.backlog_count ?? 0),
+      lastStatus: String(row.last_status),
+      lastError: row.last_error ? String(row.last_error) : null,
+      details,
+    };
+  } catch {
+    return null;
+  }
+}
 
 export function markStartupReady(ready = true): void {
   startupReady = ready;
@@ -71,6 +202,8 @@ export interface SchedulerStatus {
   missedIntervalsCount: number;
   startupReady: boolean;
   lastHeartbeatAt: string | null;
+  backlogCount: number;
+  heartbeat: SchedulerHeartbeatRecord | null;
   lastMessage: string | null;
   marketStatus: ReturnType<typeof getMarketSessionStatus>;
   nifty500Meta: UniverseVerificationMeta;
@@ -105,6 +238,8 @@ export interface AutomatedCycleResult {
   idempotencyKey?: string;
   syncJobId?: string;
   scanJobId?: string;
+  v7RunId?: string;
+  reusedV7RunId?: string;
   targetCandleStart?: string;
   candleSynced?: boolean;
   providerDelayed?: boolean;
@@ -188,6 +323,36 @@ export async function runAutomated30mCycle(options?: {
     };
   }
 
+  // Coordinate with any already-running durable V7 run for this universe so manual + scheduled runs never collide
+  try {
+    const activeV7 = db
+      .prepare(
+        `SELECT run_id FROM v7_scan_runs
+         WHERE universe_id = ? AND status = 'RUNNING'
+         ORDER BY started_at DESC LIMIT 1`
+      )
+      .get(universeId) as { run_id: string } | undefined;
+    if (activeV7) {
+      missedIntervalsCount++;
+      recordSchedulerHeartbeat(db, {
+        nextDueAt: getNextScheduled30mSync(now, cfg.publicationDelaySeconds, includeShort).scheduledAt,
+        lastStatus: 'DEFERRED_ACTIVE_V7_RUN',
+        lastError: null,
+        details: { universeId, reusedV7RunId: activeV7.run_id },
+      });
+      return {
+        skipped: true,
+        reason: `Active durable V7 run ${activeV7.run_id} already in progress for ${universeId}.`,
+        universeId,
+        idempotencyKey,
+        reusedV7RunId: activeV7.run_id,
+        targetCandleStart: latestSlot.candleStart,
+      };
+    }
+  } catch {
+    // ignore if table absent
+  }
+
   const lockResult = acquireJobLock(db, {
     lockKey: GLOBAL_AUTO_LOCK_KEY,
     jobId: cycleJobId,
@@ -214,6 +379,16 @@ export async function runAutomated30mCycle(options?: {
         | undefined
     )?.value as 'FULL_MARKET' | 'OPTIMIZED' | undefined) ??
     'OPTIMIZED';
+
+  const cycleStartedIso = new Date().toISOString();
+  recordSchedulerHeartbeat(db, {
+    nowIso: cycleStartedIso,
+    lastCycleStartedAt: cycleStartedIso,
+    nextDueAt: getNextScheduled30mSync(now, cfg.publicationDelaySeconds, includeShort).scheduledAt,
+    lastStatus: 'RUNNING',
+    lastError: null,
+    details: { universeId, targetCandleStart: latestSlot.candleStart, idempotencyKey },
+  });
 
   cycleBusy = true;
   try {
@@ -262,14 +437,24 @@ export async function runAutomated30mCycle(options?: {
       idempotencyKey,
     });
 
-    // Run MarketLens V7 deterministic multi-timeframe evaluation (0 external API calls)
+    // Run MarketLens V7 deterministic multi-timeframe pipeline (unified durable run)
+    let v7RunId: string | undefined;
     try {
-      runV7LocalScan(db, {
-        universeId,
-        now,
-        isCachedSnapshot: !candleSynced,
-        isHistoricalHydration: false,
-      });
+      if (!options?.skipSync) {
+        const v7Sync = await runV7SyncAndScan(db, {
+          universeId,
+          mode: 'SCHEDULED_30M',
+        });
+        v7RunId = v7Sync.runId;
+      } else {
+        const localRes = runV7LocalScan(db, {
+          universeId,
+          now,
+          isCachedSnapshot: !candleSynced,
+          isHistoricalHydration: false,
+        });
+        v7RunId = localRes.scanId;
+      }
     } catch (v7Err) {
       console.error('V7 post-sync evaluation error (non-fatal):', v7Err);
     }
@@ -286,15 +471,36 @@ export async function runAutomated30mCycle(options?: {
       ? `Synced & scanned ${universeId} for completed 30m slot ${latestSlot.startTimeIst}-${latestSlot.endTimeIst} IST.`
       : `Scanned ${universeId} from local DB; upstream candle ${latestSlot.candleStart} delayed.`;
 
+    recordSchedulerHeartbeat(db, {
+      nowIso,
+      lastCycleCompletedAt: nowIso,
+      lastSuccessAt: candleSynced ? nowIso : null,
+      nextDueAt: getNextScheduled30mSync(now, cfg.publicationDelaySeconds, includeShort).scheduledAt,
+      lastStatus: candleSynced ? 'COMPLETED' : 'COMPLETED_DELAYED',
+      lastError: null,
+      details: { universeId, scanJobId: scanJob.id, v7RunId, candleSynced },
+    });
+
     return {
       universeId,
       idempotencyKey,
       syncJobId,
       scanJobId: scanJob.id,
+      v7RunId,
       targetCandleStart: latestSlot.candleStart,
       candleSynced,
       providerDelayed: !candleSynced,
     };
+  } catch (err) {
+    const errIso = new Date().toISOString();
+    recordSchedulerHeartbeat(db, {
+      nowIso: errIso,
+      lastCycleCompletedAt: errIso,
+      lastStatus: 'ERROR',
+      lastError: err instanceof Error ? err.message : 'Automated 30m cycle failed',
+      details: { universeId, idempotencyKey },
+    });
+    throw err;
   } finally {
     releaseJobLock(db, GLOBAL_AUTO_LOCK_KEY, cycleJobId);
     cycleBusy = false;
@@ -312,6 +518,14 @@ export async function runSchedulerTick(options?: {
   const db = options?.db ?? getDb();
   const cfg = getAutomationConfig();
   lastHeartbeatAt = new Date().toISOString();
+  const nowForTick = options?.now ?? new Date();
+  const includeShortTick =
+    (
+      db.prepare(`SELECT value FROM app_settings WHERE key = 'include_shortened_closing_candle'`).get() as
+        | { value: string }
+        | undefined
+    )?.value !== 'false';
+  const nextDueTick = getNextScheduled30mSync(nowForTick, cfg.publicationDelaySeconds, includeShortTick).scheduledAt;
   try {
     db.prepare(
       `INSERT INTO app_settings (key, value, updated_at) VALUES ('scheduler_last_heartbeat_at', ?, ?)
@@ -320,6 +534,12 @@ export async function runSchedulerTick(options?: {
   } catch {
     // ignore
   }
+  recordSchedulerHeartbeat(db, {
+    nowIso: lastHeartbeatAt,
+    nextDueAt: nextDueTick,
+    lastStatus: isAutoScanEnabled(db) ? 'IDLE_HEARTBEAT' : 'DISABLED',
+    lastError: null,
+  });
   if (!isAutoScanEnabled(db)) {
     return { skipped: true, reason: 'Automatic 30m scan is disabled.' };
   }
@@ -478,11 +698,16 @@ export function getSchedulerStatus(dbOverride?: DatabaseSync): SchedulerStatus {
       | undefined
   )?.value ?? lastTriggeredCandleStart;
 
-  const persistedHeartbeat = (
-    db.prepare(`SELECT value FROM app_settings WHERE key = 'scheduler_last_heartbeat_at'`).get() as
-      | { value: string }
-      | undefined
-  )?.value ?? lastHeartbeatAt;
+  const heartbeat = getLatestSchedulerHeartbeat(db);
+  const backlogCount = getSchedulerBacklogCount(db);
+  const persistedHeartbeat =
+    heartbeat?.lastHeartbeatAt ??
+    (
+      db.prepare(`SELECT value FROM app_settings WHERE key = 'scheduler_last_heartbeat_at'`).get() as
+        | { value: string }
+        | undefined
+    )?.value ??
+    lastHeartbeatAt;
 
   return {
     running: schedulerTimer !== null,
@@ -501,6 +726,8 @@ export function getSchedulerStatus(dbOverride?: DatabaseSync): SchedulerStatus {
     missedIntervalsCount,
     startupReady,
     lastHeartbeatAt: persistedHeartbeat,
+    backlogCount,
+    heartbeat,
     lastMessage: lastCycleMessage,
     marketStatus: getMarketSessionStatus(),
     nifty500Meta: getUniverseVerificationMeta(db, cfg.universe, 24),

@@ -168,12 +168,12 @@ export class AlphaVantageProvider implements MarketDataProvider {
       name: this.name,
       enabled: true,
       configured: true,
-      status: this.dailyCallsUsed < this.dailyLimit ? 'READY' : 'QUOTA_EXHAUSTED',
+      status: this.dailyCallsUsed < this.dailyLimit ? 'CONFIGURED_UNVERIFIED' : 'QUOTA_EXHAUSTED',
       quotaLimit: this.dailyLimit,
       quotaRemaining: Math.max(0, this.dailyLimit - this.dailyCallsUsed),
       latestAvailableSession: null,
       capabilities: this.capabilities,
-      message: `API key configured for 1D spot validation (${
+      message: `API key configured (unverified — 1D spot validation only; ${
         this.dailyLimit - this.dailyCallsUsed
       }/${this.dailyLimit} calls remaining).`,
       checkedAt,

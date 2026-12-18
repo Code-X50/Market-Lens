@@ -155,6 +155,11 @@ export const StockDetails: React.FC<StockDetailsProps> = ({ symbol, onBack }) =>
                 {ev.triggerLabel}
               </span>
             )}
+            {ev.eligibility.watchOnlyMissingIntraday && (
+              <span className="px-2 py-0.5 text-xs font-medium rounded border border-sky-500/30 bg-sky-500/10 text-sky-300">
+                Watch-only (missing fresh intraday)
+              </span>
+            )}
           </div>
         </div>
 
@@ -169,7 +174,7 @@ export const StockDetails: React.FC<StockDetailsProps> = ({ symbol, onBack }) =>
         </button>
       </div>
 
-      {/* Separated Price Reconciliation & Key Levels */}
+      {/* Separated Price Reconciliation & Key V7.1 Risk Levels */}
       <div className="grid grid-cols-2 lg:grid-cols-6 gap-2.5">
         <div className="rounded-lg border border-slate-800 bg-[#0F1522] p-3">
           <div className="text-[11px] text-slate-400">Latest Price</div>
@@ -192,11 +197,13 @@ export const StockDetails: React.FC<StockDetailsProps> = ({ symbol, onBack }) =>
         </div>
 
         <div className="rounded-lg border border-slate-800 bg-[#0F1522] p-3">
-          <div className="text-[11px] text-slate-400">Next Trigger</div>
+          <div className="text-[11px] text-slate-400">Next Trigger / Max Entry</div>
           <div className="text-base font-mono font-semibold text-sky-300 mt-0.5">
             {formatInr(ev.risk.nextTrigger)}
           </div>
-          <div className="text-[10px] text-slate-400 mt-0.5">{ev.setupLabel}</div>
+          <div className="text-[10px] font-mono text-slate-400 mt-0.5">
+            Max: {formatInr(ev.risk.maxAllowedEntryPrice)}
+          </div>
         </div>
 
         <div className="rounded-lg border border-slate-800 bg-[#0F1522] p-3">
@@ -212,12 +219,13 @@ export const StockDetails: React.FC<StockDetailsProps> = ({ symbol, onBack }) =>
         </div>
 
         <div className="rounded-lg border border-slate-800 bg-[#0F1522] p-3">
-          <div className="text-[11px] text-slate-400">Invalidation</div>
+          <div className="text-[11px] text-slate-400">Invalidation &amp; R:R</div>
           <div className="text-base font-mono font-semibold text-rose-300 mt-0.5">
             {formatInr(ev.risk.invalidationLevel)}
           </div>
-          <div className="text-[10px] text-slate-400 mt-0.5">
+          <div className="text-[10px] font-mono text-slate-300 mt-0.5">
             {ev.risk.riskPct !== null ? `Risk ${ev.risk.riskPct.toFixed(1)}%` : '—'}
+            {ev.risk.rewardToRisk !== null ? ` · ${ev.risk.rewardToRisk.toFixed(2)}R` : ''}
           </div>
         </div>
 
@@ -236,6 +244,13 @@ export const StockDetails: React.FC<StockDetailsProps> = ({ symbol, onBack }) =>
         <div className="rounded-lg border border-amber-500/40 bg-amber-500/10 px-3.5 py-2 text-xs text-amber-200 flex items-center gap-2">
           <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0" />
           <span>{ev.price.discrepancyNote}</span>
+        </div>
+      )}
+
+      {ev.positionExitSignal?.exitMonitoringWarning && (
+        <div className="rounded-lg border border-amber-500/40 bg-amber-500/10 px-3.5 py-2 text-xs text-amber-200 flex items-center gap-2">
+          <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0" />
+          <span>Position Exit Monitoring Warning: {ev.positionExitSignal.exitMonitoringWarning}</span>
         </div>
       )}
 
@@ -267,6 +282,100 @@ export const StockDetails: React.FC<StockDetailsProps> = ({ symbol, onBack }) =>
           mainResistance={ev.risk.mainResistance}
           invalidationLevel={ev.risk.invalidationLevel}
         />
+      </div>
+
+      {/* V7.1 Pre-Decision Risk & Score Breakdown */}
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+        <section className="rounded-lg border border-slate-800 bg-[#0F1522] p-4 space-y-2.5 text-xs">
+          <h2 className="text-sm font-semibold text-slate-200">
+            Pre-Decision Risk &amp; Setup Plan ({ev.risk.riskValid ? 'Valid' : 'Gated'})
+          </h2>
+          <div className="grid grid-cols-2 gap-2 font-mono bg-[#121929] rounded p-3">
+            <div>
+              <div className="text-[10px] font-sans text-slate-400">Risk / Share</div>
+              <div className="text-rose-300">{formatInr(ev.risk.riskPerShare)}</div>
+            </div>
+            <div>
+              <div className="text-[10px] font-sans text-slate-400">Reward / Share</div>
+              <div className="text-emerald-300">{formatInr(ev.risk.rewardPerShare)}</div>
+            </div>
+            <div>
+              <div className="text-[10px] font-sans text-slate-400">ATR Above Trigger</div>
+              <div className="text-slate-200">
+                {ev.risk.atrAboveTrigger !== null && ev.risk.atrAboveTrigger !== undefined
+                  ? `${ev.risk.atrAboveTrigger.toFixed(2)} ATR`
+                  : '—'}
+              </div>
+            </div>
+            <div>
+              <div className="text-[10px] font-sans text-slate-400">ATR Above Daily EMA21</div>
+              <div className="text-slate-200">
+                {ev.risk.atrAboveEma21 !== null && ev.risk.atrAboveEma21 !== undefined
+                  ? `${ev.risk.atrAboveEma21.toFixed(2)} ATR`
+                  : '—'}
+              </div>
+            </div>
+          </div>
+
+          {ev.activePlan && (
+            <div className="rounded border border-slate-800 bg-[#121929] p-3 space-y-1 font-mono text-[11px]">
+              <div className="flex justify-between">
+                <span className="font-sans text-slate-400">Plan Path / Status</span>
+                <span className="text-slate-200">
+                  {ev.activePlan.setupType} · {ev.activePlan.status}
+                </span>
+              </div>
+              <div className="flex justify-between">
+                <span className="font-sans text-slate-400">Expiry / Remaining</span>
+                <span className="text-slate-200">
+                  {ev.activePlan.expiresAfterSession} ({ev.activePlan.sessionsRemaining} sess.)
+                </span>
+              </div>
+              {ev.activePlan.firstCrossingOutcome && (
+                <div className="flex justify-between">
+                  <span className="font-sans text-slate-400">First Crossing</span>
+                  <span className="text-amber-300">
+                    {ev.activePlan.firstCrossingOutcome} ({formatIstShort(ev.activePlan.firstCrossingBar)})
+                  </span>
+                </div>
+              )}
+            </div>
+          )}
+
+          {ev.risk.riskNotes.length > 0 && (
+            <ul className="list-disc pl-4 text-slate-400 space-y-0.5">
+              {ev.risk.riskNotes.map((n, i) => (
+                <li key={i}>{n}</li>
+              ))}
+            </ul>
+          )}
+        </section>
+
+        <section className="rounded-lg border border-slate-800 bg-[#0F1522] p-4 space-y-3 text-xs">
+          <h2 className="text-sm font-semibold text-slate-200">
+            Score Breakdown (Trend {ev.scores.trendStrength.toFixed(0)}/100 · Opp {ev.scores.earlyOpportunityScore.toFixed(0)}/100)
+          </h2>
+          <div className="space-y-1.5">
+            {ev.scores.opportunityComponents.map((c) => (
+              <div
+                key={c.label}
+                className="flex items-center justify-between gap-2 rounded border border-slate-800 bg-[#121929] px-2.5 py-1.5"
+              >
+                <div>
+                  <span className="text-slate-200 font-medium">{c.label}</span>
+                  <span className="text-slate-400 ml-2">{c.detail}</span>
+                </div>
+                <span className="font-mono text-slate-200 shrink-0">
+                  {c.unknown ? (
+                    <span className="text-amber-300">Unknown / {c.max}</span>
+                  ) : (
+                    `${c.score.toFixed(1)} / ${c.max}`
+                  )}
+                </span>
+              </div>
+            ))}
+          </div>
+        </section>
       </div>
 
       {/* Six Preserved Source Indicators */}

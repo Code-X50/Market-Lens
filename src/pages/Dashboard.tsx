@@ -1,6 +1,17 @@
 import React, { useState } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
-import { AlertTriangle, CheckCircle2, Clock, Plus, X } from 'lucide-react';
+import {
+  Activity,
+  AlertTriangle,
+  BarChart3,
+  CheckCircle2,
+  Clock,
+  Play,
+  Plus,
+  ShieldCheck,
+  Square,
+  X,
+} from 'lucide-react';
 import { V7EvaluationList } from '../components/V7EvaluationList';
 import { apiFetch } from '../lib/api';
 import {
@@ -35,6 +46,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
     notes: string;
   } | null>(null);
   const [posBusy, setPosBusy] = useState(false);
+  const [runActionBusy, setRunActionBusy] = useState(false);
 
   const openTrackForItem = (item: V7SymbolEvaluation) => {
     const px = item.price.displayPrice ?? item.risk.nextTrigger ?? 0;
@@ -89,6 +101,19 @@ export const Dashboard: React.FC<DashboardProps> = ({
     }
   };
 
+  const handleRunAction = async (action: 'cancel' | 'resume', runId: string) => {
+    setRunActionBusy(true);
+    try {
+      await apiFetch(`/api/v7/runs/${encodeURIComponent(runId)}/${action}`, {
+        method: 'POST',
+      });
+      await qc.invalidateQueries({ queryKey: ['v7-dashboard'] });
+      await qc.invalidateQueries({ queryKey: ['v7-runs'] });
+    } finally {
+      setRunActionBusy(false);
+    }
+  };
+
   if (isLoading && !data) {
     return (
       <div className="rounded-lg border border-slate-800 bg-[#0F1522] p-8 text-center text-sm text-slate-400">
@@ -102,52 +127,129 @@ export const Dashboard: React.FC<DashboardProps> = ({
   const breakouts = data?.sections.breakoutsAndRetests ?? [];
   const openPositions = data?.openPositions ?? [];
   const cov = data?.coverage;
-  const syncProgress = data?.syncProgress;
+  const part = cov?.partitionCounts;
+  const activeRun = data?.activeRun;
+  const lastComplete = data?.lastCompleteSnapshot;
+  const breadth = data?.breadth;
 
   return (
     <div className="space-y-6">
-      {/* Compact Data Freshness & Coverage Strip */}
-      <div className="rounded-lg border border-slate-800 bg-[#0F1522] px-4 py-3 flex flex-wrap items-center justify-between gap-3">
-        <div className="flex flex-wrap items-center gap-x-5 gap-y-1.5 text-xs">
-          <div className="flex items-center gap-1.5 text-slate-300">
-            <Clock className="w-3.5 h-3.5 text-emerald-400" />
-            <span>Last data:</span>
-            <span className="font-mono text-slate-100">
-              {formatIstShort(data?.lastDataTimestamp)}
-            </span>
-          </div>
-
-          <div className="flex items-center gap-1.5 text-slate-300">
-            <CheckCircle2 className="w-3.5 h-3.5 text-sky-400" />
-            <span>Usable coverage:</span>
-            <span className="font-mono text-slate-100">
-              {cov?.watchEligible ?? 0} watch · {cov?.triggerEligible ?? 0} live-trigger / {cov?.totalSymbols ?? 0}
-            </span>
-          </div>
-
-          {data?.syncRunning && syncProgress && (
-            <div className="text-emerald-300 font-mono">
-              {syncProgress.processedSymbols}/{syncProgress.totalSymbols} · {syncProgress.message}
+      {/* Compact Snapshot, Partition Coverage & Universe Selector Strip */}
+      <div className="rounded-lg border border-slate-800 bg-[#0F1522] px-4 py-3 space-y-2.5">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex flex-wrap items-center gap-x-5 gap-y-1.5 text-xs">
+            <div className="flex items-center gap-1.5 text-slate-300">
+              <Clock className="w-3.5 h-3.5 text-emerald-400" />
+              <span>Last data:</span>
+              <span className="font-mono text-slate-100">
+                {formatIstShort(data?.lastDataTimestamp)}
+              </span>
             </div>
-          )}
+
+            <div className="flex items-center gap-1.5 text-slate-300">
+              <CheckCircle2 className="w-3.5 h-3.5 text-sky-400" />
+              <span>Eligibility (independent):</span>
+              <span className="font-mono text-slate-100">
+                {cov?.watchEligible ?? 0} watch · {cov?.triggerEligible ?? 0} live-trigger / {cov?.totalSymbols ?? 0}
+              </span>
+            </div>
+
+            <div className="flex items-center gap-1.5 text-slate-300">
+              <ShieldCheck className="w-3.5 h-3.5 text-slate-400" />
+              <span>Snapshot:</span>
+              <span className="font-mono text-slate-200">
+                {lastComplete
+                  ? `Complete (${formatIstShort(lastComplete.completedAt)})`
+                  : 'No complete snapshot yet'}
+              </span>
+            </div>
+
+            {data?.liveEntryDeliveryEnabled === false && (
+              <span className="px-2 py-0.5 text-[11px] rounded border border-amber-500/30 bg-amber-500/10 text-amber-200">
+                Entry delivery suppressed (dev) · Exit monitoring active
+              </span>
+            )}
+          </div>
+
+          <div className="flex items-center gap-2">
+            <label htmlFor="dash-universe" className="text-xs text-slate-400">
+              Universe
+            </label>
+            <select
+              id="dash-universe"
+              value={selectedUniverse}
+              onChange={(e) => onUniverseChange(e.target.value)}
+              className="text-xs rounded border border-slate-700 bg-[#0B0F17] px-2.5 py-1 text-slate-200 focus:outline-none focus:ring-1 focus:ring-emerald-500"
+            >
+              <option value="NIFTY_500">Nifty 500</option>
+              <option value="NIFTY_50">Nifty 50</option>
+              <option value="NIFTY_100">Nifty 100</option>
+              <option value="NIFTY_200">Nifty 200</option>
+              <option value="CUSTOM_WATCHLIST">Custom Watchlist</option>
+            </select>
+          </div>
         </div>
 
-        <div className="flex items-center gap-2">
-          <label htmlFor="dash-universe" className="text-xs text-slate-400">
-            Universe
-          </label>
-          <select
-            id="dash-universe"
-            value={selectedUniverse}
-            onChange={(e) => onUniverseChange(e.target.value)}
-            className="text-xs rounded border border-slate-700 bg-[#0B0F17] px-2.5 py-1 text-slate-200 focus:outline-none focus:ring-1 focus:ring-emerald-500"
-          >
-            <option value="NIFTY_500">Nifty 500</option>
-            <option value="NIFTY_50">Nifty 50</option>
-            <option value="NIFTY_100">Nifty 100</option>
-            <option value="CUSTOM_WATCHLIST">Custom Watchlist</option>
-          </select>
-        </div>
+        {/* Exact Scoped Partition Counts (disjoint buckets summing strictly to frozen membership) */}
+        {part && (
+          <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-800/80 text-[11px]">
+            <div className="flex flex-wrap items-center gap-x-4 gap-y-1 font-mono text-slate-400">
+              <span className="font-sans text-slate-500">Universe partition:</span>
+              <span>
+                Analyzed <strong className="text-emerald-300">{part.analyzed}</strong>
+              </span>
+              <span>
+                Blocked <strong className="text-slate-200">{part.terminalBlocked}</strong>
+              </span>
+              <span>
+                Pending <strong className="text-sky-300">{part.pending}</strong>
+              </span>
+              <span>
+                Running <strong className="text-amber-300">{part.running}</strong>
+              </span>
+              <span>
+                Retry Due <strong className="text-amber-300">{part.retryDue}</strong>
+              </span>
+              <span className="text-slate-500">
+                (Total {part.analyzed + part.terminalBlocked + part.pending + part.running + part.retryDue} / {cov?.totalSymbols ?? 0})
+              </span>
+            </div>
+
+            {activeRun && (
+              <div className="flex items-center gap-2">
+                <span className="inline-flex items-center gap-1 font-mono text-emerald-300">
+                  <Activity className="w-3 h-3" />
+                  Run {activeRun.status}:{' '}
+                  {activeRun.processedSymbols ??
+                    (activeRun.analyzedCount ?? 0) +
+                      (activeRun.blockedCount ?? 0) +
+                      (activeRun.terminalErrorCount ?? 0)}
+                  /{activeRun.totalSymbols}
+                </span>
+                {(activeRun.status === 'RUNNING' || activeRun.status === 'PENDING') && (
+                  <button
+                    type="button"
+                    disabled={runActionBusy}
+                    onClick={() => handleRunAction('cancel', activeRun.runId)}
+                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-rose-500/40 bg-rose-500/10 text-rose-300 hover:bg-rose-500/20"
+                  >
+                    <Square className="w-2.5 h-2.5" /> Cancel
+                  </button>
+                )}
+                {activeRun.status === 'PARTIAL' && (
+                  <button
+                    type="button"
+                    disabled={runActionBusy}
+                    onClick={() => handleRunAction('resume', activeRun.runId)}
+                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-sky-500/40 bg-sky-500/10 text-sky-300 hover:bg-sky-500/20"
+                  >
+                    <Play className="w-2.5 h-2.5" /> Resume
+                  </button>
+                )}
+              </div>
+            )}
+          </div>
+        )}
       </div>
 
       {data?.dataStatus.warning && (
@@ -155,6 +257,77 @@ export const Dashboard: React.FC<DashboardProps> = ({
           <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0" />
           <span>{data.dataStatus.warning}</span>
         </div>
+      )}
+
+      {/* Market Breadth & Sector Leadership Summary (Scoped with Explicit Coverage Denominator) */}
+      {breadth && breadth.membershipCount > 0 && (
+        <section
+          aria-labelledby="sec-breadth"
+          className="rounded-lg border border-slate-800 bg-[#0F1522] p-4 space-y-3"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <BarChart3 className="w-4 h-4 text-sky-400" />
+              <h2 id="sec-breadth" className="text-sm font-semibold text-slate-100">
+                Universe Breadth &amp; Sector Ranking ({selectedUniverse})
+              </h2>
+            </div>
+            <span className="text-xs font-mono text-slate-400">
+              Valid coverage: {breadth.validCoverageCount} / {breadth.membershipCount} (
+              {typeof breadth.coveragePct === 'number' ? `${breadth.coveragePct.toFixed(1)}%` : '—'})
+            </span>
+          </div>
+
+          {breadth.coverageNotice && (
+            <div className="rounded border border-amber-500/30 bg-amber-500/10 px-3 py-1.5 text-xs text-amber-200 flex items-center gap-2">
+              <AlertTriangle className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+              <span>{breadth.coverageNotice}</span>
+            </div>
+          )}
+
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 text-xs">
+            <div className="rounded border border-slate-800 bg-[#121929] p-2.5">
+              <div className="text-[10px] text-slate-400">Advances / Declines</div>
+              <div className="font-mono text-sm font-semibold mt-0.5">
+                <span className="text-emerald-300">{breadth.advances}</span>
+                <span className="text-slate-500 mx-1">/</span>
+                <span className="text-rose-300">{breadth.declines}</span>
+              </div>
+              <div className="text-[10px] text-slate-500 mt-0.5">
+                Above EMA21:{' '}
+                {typeof breadth.pctAboveEma21 === 'number' ? `${breadth.pctAboveEma21.toFixed(0)}%` : '—'}
+              </div>
+            </div>
+            <div className="rounded border border-slate-800 bg-[#121929] p-2.5">
+              <div className="text-[10px] text-slate-400">Above Daily SMA50 / 200</div>
+              <div className="font-mono text-sm font-semibold text-sky-300 mt-0.5">
+                {typeof breadth.pctAboveSma50 === 'number' ? `${breadth.pctAboveSma50.toFixed(0)}%` : '—'}
+                <span className="text-slate-500 mx-1">/</span>
+                {typeof breadth.pctAboveSma200 === 'number' ? `${breadth.pctAboveSma200.toFixed(0)}%` : '—'}
+              </div>
+              <div className="text-[10px] text-slate-500 mt-0.5">
+                Valid base: {breadth.validCoverageCount} stocks
+              </div>
+            </div>
+            <div className="rounded border border-slate-800 bg-[#121929] p-2.5 sm:col-span-2">
+              <div className="text-[10px] text-slate-400 mb-1">Top Sectors (by Avg Trend &amp; Valid Breadth)</div>
+              {!Array.isArray(breadth.sectorRanking) || breadth.sectorRanking.length === 0 ? (
+                <div className="text-[11px] text-slate-500">No sector classifications with valid coverage yet.</div>
+              ) : (
+                <div className="flex flex-wrap gap-1.5">
+                  {breadth.sectorRanking.slice(0, 4).map((s) => (
+                    <span
+                      key={s.sector}
+                      className="text-[11px] font-mono px-2 py-0.5 rounded bg-slate-800/80 border border-slate-700 text-slate-200"
+                    >
+                      {s.sector} · Tr {typeof s.avgTrendStrength === 'number' ? s.avgTrendStrength.toFixed(0) : '—'} ({s.watchEligible}/{s.symbolsInUniverse})
+                    </span>
+                  ))}
+                </div>
+              )}
+            </div>
+          </div>
+        </section>
       )}
 
       {/* 1. Early entries */}
@@ -165,7 +338,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
               Early entries ({earlyEntries.length})
             </h1>
             <p className="text-xs text-slate-400">
-              Qualifying 30M early reversals triggered while price is still below main resistance.
+              Qualifying 30M early reversals triggered while price is still below main resistance with validated pre-decision R:R.
             </p>
           </div>
         </div>
@@ -188,7 +361,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
             Preparing ({preparing.length})
           </h2>
           <p className="text-xs text-slate-400">
-            Strong leaders pulling back to support or tightening below resistance with clear trigger and invalidation levels.
+            Strong leaders pulling back to support or tightening below resistance with clear trigger, invalidation, and max entry price.
           </p>
         </div>
         <V7EvaluationList
@@ -225,7 +398,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
               Positions &amp; exits ({openPositions.length})
             </h2>
             <p className="text-xs text-slate-400">
-              Tracked positions and explicitly labeled simulations monitored independently for trailing-stop or 2H Chandelier exits.
+              Tracked positions and explicitly labeled simulations monitored independently for monotonic trailing-stop or 2H Chandelier exits.
             </p>
           </div>
           <button
@@ -255,6 +428,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
             {openPositions.map((pos) => {
               const matchedEval = data?.sections.positionsAndExits.find((e) => e.symbol === pos.symbol);
               const exitAlert = matchedEval?.positionExitSignal?.shouldExit;
+              const exitWarning = matchedEval?.positionExitSignal?.exitMonitoringWarning;
               return (
                 <div
                   key={pos.id}
@@ -317,6 +491,12 @@ export const Dashboard: React.FC<DashboardProps> = ({
 
                   {matchedEval?.positionExitSignal?.reason && (
                     <p className="text-xs text-rose-300">{matchedEval.positionExitSignal.reason}</p>
+                  )}
+                  {exitWarning && (
+                    <p className="text-xs text-amber-300 flex items-center gap-1.5">
+                      <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                      {exitWarning}
+                    </p>
                   )}
                   {pos.notes && <p className="text-xs text-slate-400">{pos.notes}</p>}
                 </div>

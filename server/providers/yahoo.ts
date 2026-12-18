@@ -741,12 +741,13 @@ export class YahooFinanceProvider implements MarketDataProvider {
       };
     }
 
+    const verified = Boolean(this.lastVerifiedCandle || this.lastSuccessAt);
     return {
       providerId: this.id,
       name: this.name,
       enabled: true,
       configured: true,
-      status: this.lastVerifiedCandle ? 'CONNECTION_VERIFIED' : 'READY',
+      status: verified ? 'CONNECTION_VERIFIED' : 'CONFIGURED_UNVERIFIED',
       quotaLimit: null,
       quotaRemaining: null,
       latestAvailableSession: this.lastVerifiedCandle,
@@ -756,9 +757,9 @@ export class YahooFinanceProvider implements MarketDataProvider {
       last429At: this.last429At,
       lastSuccessAt: this.lastSuccessAt,
       capabilities: this.capabilities,
-      message: this.lastVerifiedCandle
-        ? `Cached telemetry active (^NSEI / 30M). Latest verified 30M candle: ${this.lastVerifiedCandle}.`
-        : 'Ready for NSE 30M & ^NSEI benchmark sync (cached telemetry — no live probe run).',
+      message: verified
+        ? `Live telemetry verified (^NSEI / 30M). Latest verified 30M candle: ${this.lastVerifiedCandle ?? this.lastSuccessAt}.`
+        : 'Configured, unverified — no live request or probe has succeeded yet.',
       checkedAt,
     };
   }

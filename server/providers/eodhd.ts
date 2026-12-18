@@ -170,14 +170,14 @@ export class EodhdProvider implements MarketDataProvider {
       name: this.name,
       enabled: true,
       configured: true,
-      status: this.dailyCallsUsed < this.dailyLimit ? 'READY' : 'QUOTA_EXHAUSTED',
+      status: this.dailyCallsUsed < this.dailyLimit ? 'CONFIGURED_UNVERIFIED' : 'QUOTA_EXHAUSTED',
       quotaLimit: this.dailyLimit,
       quotaRemaining: Math.max(0, this.dailyLimit - this.dailyCallsUsed),
       latestAvailableSession: null,
       capabilities: this.capabilities,
-      message: `API key configured (1D EOD only). Session budget: ${
+      message: `API key configured (unverified — 1D EOD only; session budget ${
         this.dailyLimit - this.dailyCallsUsed
-      }/${this.dailyLimit}.`,
+      }/${this.dailyLimit}).`,
       checkedAt,
     };
   }

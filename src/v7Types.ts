@@ -1,5 +1,5 @@
 /**
- * MarketLens V7 — Frontend TypeScript Contracts (mirrors /api/v7/* responses).
+ * MarketLens V7.1 — Frontend TypeScript Contracts (mirrors /api/v7/* responses).
  */
 
 export type V7Status =
@@ -12,6 +12,7 @@ export type V7Status =
   | 'BREAKOUT_TIME_UNVERIFIED'
   | 'POST_BREAKOUT'
   | 'RESISTANCE_TESTED'
+  | 'FAILED_BREAKOUT'
   | 'EXTENDED'
   | 'INVALIDATED'
   | 'EXPIRED'
@@ -35,6 +36,9 @@ export type V7FailureCategory =
   | 'DELAYED'
   | 'STALE'
   | 'PARTIAL_AGGREGATION'
+  | 'INTERNAL_GAP'
+  | 'NONFINAL_BAR'
+  | 'FUTURE_UNAVAILABLE'
   | 'RATE_LIMITED'
   | 'UNMAPPED'
   | 'PROVIDER_FAILURE';
@@ -79,7 +83,7 @@ export interface V7IndicatorResult {
 export interface V7SetupPlan {
   id: string;
   symbol: string;
-  setupType: 'TIGHT_BASE' | 'PULLBACK';
+  setupType: 'TIGHT_BASE' | 'PULLBACK' | 'RETEST';
   status: string;
   createdAt: string;
   createdSessionDate: string;
@@ -97,6 +101,11 @@ export interface V7SetupPlan {
   triggeredPrice: number | null;
   triggerCandleStart: string | null;
   invalidationReason: string | null;
+  firstCrossingBar?: string | null;
+  firstCrossingOutcome?: string | null;
+  firstCrossingReason?: string | null;
+  isAmbiguous?: boolean;
+  qualifyingPaths?: string[];
 }
 
 export interface V7TrackedPosition {
@@ -111,6 +120,7 @@ export interface V7TrackedPosition {
   initialRisk: number | null;
   targetPrice: number | null;
   trailingStop: number | null;
+  trailingStopEffectiveAt?: string | null;
   lastEvaluationTime: string;
   notes: string | null;
   isSimulation: boolean;
@@ -128,6 +138,14 @@ export interface V7ImmutableEvent {
   details: Record<string, unknown>;
 }
 
+export interface V7ScoreComponent {
+  label: string;
+  score: number;
+  max: number;
+  detail: string;
+  unknown?: boolean;
+}
+
 export interface V7SymbolEvaluation {
   symbol: string;
   instrumentId: string;
@@ -138,6 +156,7 @@ export interface V7SymbolEvaluation {
   configVersion: number;
   evaluatedAt: string;
   benchmarkSymbol: string;
+  processingOutcome?: string;
 
   status: V7Status;
   dashboardGroup: V7DashboardGroup;
@@ -151,10 +170,11 @@ export interface V7SymbolEvaluation {
   eligibility: {
     watchEligible: boolean;
     triggerEligible: boolean;
+    watchOnlyMissingIntraday?: boolean;
     isCachedSnapshot: boolean;
     isDelayed: boolean;
     isStale: boolean;
-    dataStatusLabel: 'FRESH' | 'CACHED' | 'DELAYED' | 'STALE' | 'INCOMPLETE';
+    dataStatusLabel: 'FRESH' | 'WATCH_ONLY' | 'CACHED' | 'DELAYED' | 'STALE' | 'INCOMPLETE';
     blockingReasons: string[];
     warnings: string[];
     timeframes: Record<'1d' | '1w' | '2h' | '30m', V7CoverageDiagnostic>;
@@ -196,9 +216,14 @@ export interface V7SymbolEvaluation {
     mainResistance: number | null;
     invalidationLevel: number | null;
     riskPerShare: number | null;
+    rewardPerShare?: number | null;
     riskPct: number | null;
     roomToResistancePct: number | null;
     rewardToRisk: number | null;
+    rawRewardToRisk?: number | null;
+    maxAllowedEntryPrice?: number | null;
+    atrAboveTrigger?: number | null;
+    atrAboveEma21?: number | null;
     riskValid: boolean;
     riskNotes: string[];
   };
@@ -206,8 +231,8 @@ export interface V7SymbolEvaluation {
   scores: {
     trendStrength: number;
     earlyOpportunityScore: number;
-    trendComponents: Array<{ label: string; score: number; max: number; detail: string }>;
-    opportunityComponents: Array<{ label: string; score: number; max: number; detail: string }>;
+    trendComponents: V7ScoreComponent[];
+    opportunityComponents: V7ScoreComponent[];
   };
 
   rawModules: {
@@ -226,6 +251,8 @@ export interface V7SymbolEvaluation {
     shouldExit: boolean;
     reason: string | null;
     trailingStop: number | null;
+    trailingStopEffectiveAt?: string | null;
+    exitMonitoringWarning?: string | null;
   } | null;
 
   reasons: string[];
@@ -235,11 +262,19 @@ export interface V7SymbolEvaluation {
 
 export interface V7SyncProgress {
   jobId: string;
+  runId?: string;
   mode: string;
   universeId: string;
-  status: 'PENDING' | 'RUNNING' | 'COMPLETED' | 'PARTIAL' | 'FAILED';
+  membershipSnapshotId?: string | null;
+  status: 'PENDING' | 'RUNNING' | 'COMPLETED' | 'PARTIAL' | 'CANCELLED' | 'FAILED';
   totalSymbols: number;
   processedSymbols: number;
+  pendingCount?: number;
+  runningCount?: number;
+  retryDueCount?: number;
+  analyzedCount?: number;
+  blockedCount?: number;
+  terminalErrorCount?: number;
   dailySynced: number;
   dailySkippedFresh: number;
   dailyFailed: number;
@@ -247,10 +282,42 @@ export interface V7SyncProgress {
   intraday30mFailed: number;
   watchEligibleCount: number;
   triggerEligibleCount: number;
+  reusedActiveJob?: boolean;
+  isCompleteSnapshot?: boolean;
   startedAt: string;
   updatedAt: string;
   completedAt: string | null;
   message: string;
+}
+
+export interface V7RunSummary {
+  runId: string;
+  mode: string;
+  universeId: string;
+  membershipSnapshotId: string | null;
+  status: 'PENDING' | 'RUNNING' | 'COMPLETED' | 'PARTIAL' | 'CANCELLED' | 'FAILED';
+  isCompleteSnapshot: boolean;
+  totalSymbols: number;
+  processedSymbols?: number;
+  pendingCount?: number;
+  runningCount?: number;
+  retryDueCount?: number;
+  analyzedCount?: number;
+  blockedCount?: number;
+  terminalErrorCount?: number;
+  partitionCounts?: {
+    pending: number;
+    running: number;
+    retryDue: number;
+    analyzed: number;
+    terminalBlocked: number;
+  };
+  watchEligibleCount: number;
+  triggerEligibleCount: number;
+  startedAt: string;
+  updatedAt: string;
+  completedAt: string | null;
+  message: string | null;
 }
 
 export interface V7PersistedAlert {
@@ -269,12 +336,51 @@ export interface V7PersistedAlert {
   createdAt: string;
 }
 
+export interface V7BreadthSummary {
+  asOfDate: string | null;
+  membershipCount: number;
+  validCoverageCount: number;
+  coveragePct: number;
+  isRepresentative: boolean;
+  coverageNotice: string | null;
+  advances: number;
+  declines: number;
+  pctAboveEma21: number | null;
+  pctAboveSma50: number | null;
+  pctAboveSma200: number | null;
+  sectorRanking: Array<{
+    sector: string;
+    symbolsInUniverse: number;
+    watchEligible: number;
+    avgTrendStrength: number;
+    advances: number;
+  }>;
+}
+
+export interface V7SchedulerHeartbeat {
+  workerId: string;
+  lastHeartbeatAt: string;
+  lastCycleStartedAt: string | null;
+  lastCycleCompletedAt: string | null;
+  lastSuccessAt: string | null;
+  nextDueAt: string | null;
+  backlogCount: number;
+  lastStatus: string;
+  lastError: string | null;
+  details: Record<string, unknown> | null;
+}
+
 export interface V7DashboardResponse {
   engineVersion: string;
   universeId: string;
+  runId?: string | null;
+  membershipSnapshotId?: string | null;
   lastDataTimestamp: string | null;
   syncRunning: boolean;
   syncProgress: V7SyncProgress | null;
+  liveEntryDeliveryEnabled?: boolean;
+  lastCompleteSnapshot?: V7RunSummary | null;
+  activeRun?: V7RunSummary | null;
   dataStatus: {
     isCached: boolean;
     isDelayed: boolean;
@@ -289,11 +395,19 @@ export interface V7DashboardResponse {
     delayed: number;
     stale: number;
     newlyListed: number;
+    partitionCounts?: {
+      pending: number;
+      running: number;
+      retryDue: number;
+      analyzed: number;
+      terminalBlocked: number;
+    };
     benchmarkStatus: {
       NIFTY500: { bars: number; latestDate: string | null; ok: boolean };
       NIFTY50: { bars: number; latestDate: string | null; ok: boolean };
     };
   };
+  breadth?: V7BreadthSummary;
   emptyEarlyEntriesReason: string | null;
   sections: {
     earlyEntries: V7SymbolEvaluation[];
@@ -318,6 +432,8 @@ export interface V7DashboardResponse {
       nextRunIso?: string;
     } | null;
     lastSyncAt: string | null;
+    backlogCount?: number;
+    heartbeat?: V7SchedulerHeartbeat | null;
   };
 }
 
@@ -327,16 +443,22 @@ export interface V7SetupParams {
   maxEma50ExtensionPct: number;
   maxDailyAtrPct: number;
   tightBaseMaxDistanceToPivotPct: number;
+  tightBaseMaxDistanceAtr?: number;
   tightBaseMinRoomToPivotPct: number;
   tightBaseMaxRange10Pct: number;
   tightBaseMaxVolDryUpRatio: number;
+  tightBaseAtrCompressionRatio?: number;
+  tightBaseRangeCompressionRatio?: number;
   pullbackMaxAtrFromEma21: number;
+  pullbackTouchAtr?: number;
   pullbackMaxDistanceBelowPivotPct: number;
   pullbackMinRoomToPivotPct: number;
   pullbackMinSupportProximityAtr: number;
   triggerMinClosePositionInBar: number;
   triggerMinVolMultiple: number;
   triggerMaxDistanceAboveTriggerPct: number;
+  triggerMaxAtrAboveTrigger?: number;
+  triggerMaxAtrAboveEma21?: number;
   triggerMinRoomLeftPct: number;
   require2hCeBullishForTrigger: boolean;
   setupExpirySessions: number;
@@ -346,6 +468,8 @@ export interface V7SetupParams {
   pivotConflictThresholdPct: number;
   nseTickSize: number;
   priceDiscrepancyWarnPct: number;
+  max2hLagSlots?: number;
+  max30mLagSlots?: number;
 }
 
 export interface V7ParametersResponse {
@@ -359,9 +483,16 @@ export interface V7ParametersResponse {
 }
 
 export interface V7CoverageResponse {
+  universeId?: string | null;
+  runId?: string | null;
   totalSymbols: number;
   watchEligible: number;
   triggerEligible: number;
+  pendingCount?: number;
+  runningCount?: number;
+  retryDueCount?: number;
+  analyzedCount?: number;
+  terminalBlockedCount?: number;
   insufficient: number;
   delayed: number;
   stale: number;
@@ -372,6 +503,61 @@ export interface V7CoverageResponse {
     NIFTY50: { bars: number; latestDate: string | null; ok: boolean };
   };
   diagnostics: V7CoverageDiagnostic[];
+}
+
+export interface V7StorageHealth {
+  backend: 'sqlite' | 'postgres';
+  status: 'HEALTHY' | 'DEGRADED' | 'ERROR';
+  schemaVersion: number;
+  persistenceVerified: boolean;
+  liveEntryDeliveryEnabled: boolean;
+  sqliteFilePath: string | null;
+  sqliteFileBytes?: number | null;
+  sqliteJournalMode: string | null;
+  postgresConfigured?: boolean;
+  postgresUrlRedacted: string | null;
+  postgresConnected: boolean | null;
+  warnings: string[];
+  checkedAt: string;
+}
+
+export interface V7MembershipAuditSummary {
+  universeId: string;
+  activeMembershipCount: number;
+  expectedBounds: { min: number; max: number } | null;
+  lastSnapshot: {
+    snapshotId: string;
+    validationStatus: string;
+    source: string;
+    effectiveDate: string | null;
+    rawRowCount: number;
+    acceptedCount: number;
+    excludedCount: number;
+    duplicateCount: number;
+    renamedCount: number;
+    unmappedCount: number;
+    suspendedCount: number;
+    validationNotes: string | null;
+    createdAt: string;
+  } | null;
+  nonAcceptedSample: Array<{
+    rawSymbol: string;
+    canonicalSymbol?: string;
+    companyName: string | null;
+    series: string | null;
+    disposition: string;
+    reason: string | null;
+  }>;
+  meta?: {
+    universeId: string;
+    memberCount: number;
+    source: string;
+    lastVerifiedAt: string | null;
+    ageHours: number | null;
+    activeSnapshotId: string | null;
+    isOfficialVerified: boolean;
+    isStale: boolean;
+  };
 }
 
 export function formatIstShort(iso: string | null | undefined): string {

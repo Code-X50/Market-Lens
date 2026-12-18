@@ -1,30 +1,102 @@
 import React, { useEffect, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { RefreshCw, RotateCcw, Save, Upload } from 'lucide-react';
+import {
+  Activity,
+  AlertTriangle,
+  Database,
+  Play,
+  RefreshCw,
+  RotateCcw,
+  Save,
+  ShieldCheck,
+  Square,
+  Upload,
+} from 'lucide-react';
 import { apiFetch } from '../lib/api';
 import {
   formatIstShort,
   type V7CoverageResponse,
+  type V7MembershipAuditSummary,
   type V7ParametersResponse,
+  type V7RunSummary,
+  type V7SchedulerHeartbeat,
   type V7SetupParams,
+  type V7StorageHealth,
 } from '../v7Types';
 
 interface SettingsProps {
   selectedUniverse: string;
 }
 
+function providerStatusBadge(status: string): string {
+  switch (status) {
+    case 'CONNECTION_VERIFIED':
+      return 'bg-emerald-500/15 text-emerald-300 border-emerald-500/40';
+    case 'CONFIGURED_UNVERIFIED':
+      return 'bg-sky-500/15 text-sky-300 border-sky-500/30';
+    case 'RATE_LIMITED':
+    case 'DEGRADED':
+      return 'bg-amber-500/15 text-amber-300 border-amber-500/40';
+    case 'AUTHENTICATION_FAILED':
+    case 'ERROR':
+      return 'bg-rose-500/15 text-rose-300 border-rose-500/40';
+    case 'UNCONNECTED':
+    case 'KEY_NOT_CONFIGURED':
+    case 'DISABLED':
+    default:
+      return 'bg-slate-800 text-slate-400 border-slate-700';
+  }
+}
+
 export const Settings: React.FC<SettingsProps> = ({ selectedUniverse }) => {
   const qc = useQueryClient();
   const [retrying, setRetrying] = useState(false);
+  const [probingProviders, setProbingProviders] = useState(false);
   const [savingParams, setSavingParams] = useState(false);
+  const [runActionBusy, setRunActionBusy] = useState<string | null>(null);
   const [paramDraft, setParamDraft] = useState<V7SetupParams | null>(null);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [csvFile, setCsvFile] = useState<File | null>(null);
   const [uploading, setUploading] = useState(false);
 
   const coverageQuery = useQuery({
-    queryKey: ['v7-coverage'],
-    queryFn: () => apiFetch<V7CoverageResponse>('/api/v7/coverage?limit=200'),
+    queryKey: ['v7-coverage', selectedUniverse],
+    queryFn: () =>
+      apiFetch<V7CoverageResponse>(
+        `/api/v7/coverage?universeId=${encodeURIComponent(selectedUniverse)}&limit=200`
+      ),
+  });
+
+  const storageHealthQuery = useQuery({
+    queryKey: ['v7-storage-health'],
+    queryFn: () => apiFetch<V7StorageHealth>('/api/v7/storage-health'),
+  });
+
+  const membershipAuditQuery = useQuery({
+    queryKey: ['v7-membership-audit', selectedUniverse],
+    queryFn: () =>
+      apiFetch<V7MembershipAuditSummary>(
+        `/api/v7/membership-audit?universeId=${encodeURIComponent(selectedUniverse)}`
+      ),
+  });
+
+  const runsQuery = useQuery({
+    queryKey: ['v7-runs', selectedUniverse],
+    queryFn: () =>
+      apiFetch<{
+        syncRunning: boolean;
+        runs: V7RunSummary[];
+        scheduler?: {
+          enabled: boolean;
+          mode: string;
+          universe: string;
+          lastSyncAt: string | null;
+          lastHeartbeatAt?: string | null;
+          backlogCount?: number;
+          heartbeat?: V7SchedulerHeartbeat | null;
+          nextScheduledSync?: { istLabel?: string };
+        };
+      }>(`/api/v7/runs?universeId=${encodeURIComponent(selectedUniverse)}&limit=10`),
   });
 
   const paramsQuery = useQuery({
@@ -37,27 +109,15 @@ export const Settings: React.FC<SettingsProps> = ({ selectedUniverse }) => {
     queryFn: () =>
       apiFetch<{
         providers: Array<{
-          id: string;
+          providerId?: string;
+          id?: string;
           name: string;
           enabled: boolean;
           status: string;
-          notes?: string;
+          message?: string;
+          lastSuccessAt?: string | null;
         }>;
       }>('/api/providers/status'),
-  });
-
-  const marketStatusQuery = useQuery({
-    queryKey: ['market-status-settings'],
-    queryFn: () =>
-      apiFetch<{
-        scheduler?: {
-          enabled: boolean;
-          mode: string;
-          universe: string;
-          lastSyncAt: string | null;
-          nextScheduledSync?: { istLabel?: string };
-        };
-      }>('/api/market/status'),
   });
 
   useEffect(() => {
@@ -72,15 +132,47 @@ export const Settings: React.FC<SettingsProps> = ({ selectedUniverse }) => {
     try {
       await apiFetch('/api/v7/retry-missing', {
         method: 'POST',
-        body: JSON.stringify({ universeId: selectedUniverse, maxSymbols: 50 }),
+        body: JSON.stringify({ universeId: selectedUniverse }),
       });
-      setStatusMsg('Retry missing data started in background. Coverage will update automatically.');
+      setStatusMsg('Full-universe retry missing data started cleanly in background.');
       await qc.invalidateQueries({ queryKey: ['v7-coverage'] });
+      await qc.invalidateQueries({ queryKey: ['v7-runs'] });
       await qc.invalidateQueries({ queryKey: ['v7-dashboard'] });
     } catch (err) {
       setStatusMsg(err instanceof Error ? err.message : 'Retry missing data failed.');
     } finally {
       setRetrying(false);
+    }
+  };
+
+  const handleLiveProviderProbe = async () => {
+    setProbingProviders(true);
+    setStatusMsg(null);
+    try {
+      await apiFetch('/api/providers/status?probe=1');
+      setStatusMsg('Live provider connectivity probe completed.');
+      await qc.invalidateQueries({ queryKey: ['providers-status'] });
+    } catch (err) {
+      setStatusMsg(err instanceof Error ? err.message : 'Live provider probe failed.');
+    } finally {
+      setProbingProviders(false);
+    }
+  };
+
+  const handleRunAction = async (runId: string, action: 'resume' | 'cancel') => {
+    setRunActionBusy(runId);
+    setStatusMsg(null);
+    try {
+      await apiFetch(`/api/v7/runs/${encodeURIComponent(runId)}/${action}`, {
+        method: 'POST',
+      });
+      setStatusMsg(action === 'resume' ? `Resumed durable run ${runId}.` : `Cancellation requested for ${runId}.`);
+      await qc.invalidateQueries({ queryKey: ['v7-runs'] });
+      await qc.invalidateQueries({ queryKey: ['v7-dashboard'] });
+    } catch (err) {
+      setStatusMsg(err instanceof Error ? err.message : `Failed to ${action} run.`);
+    } finally {
+      setRunActionBusy(null);
     }
   };
 
@@ -93,7 +185,7 @@ export const Settings: React.FC<SettingsProps> = ({ selectedUniverse }) => {
         body: JSON.stringify(reset ? { resetToDefaults: true } : { params: paramDraft }),
       });
       setParamDraft(res.current.params);
-      setStatusMsg(reset ? 'Reset V7 parameters to defaults.' : 'Saved V7 parameters.');
+      setStatusMsg(reset ? 'Reset V7.1 parameters to research defaults.' : 'Saved V7.1 parameters.');
       await qc.invalidateQueries({ queryKey: ['v7-parameters'] });
     } catch (err) {
       setStatusMsg(err instanceof Error ? err.message : 'Failed to save parameters.');
@@ -107,7 +199,7 @@ export const Settings: React.FC<SettingsProps> = ({ selectedUniverse }) => {
       method: 'POST',
       body: JSON.stringify({ enabled }),
     });
-    await qc.invalidateQueries({ queryKey: ['market-status-settings'] });
+    await qc.invalidateQueries({ queryKey: ['v7-runs'] });
   };
 
   const handleCsvUpload = async (e: React.FormEvent) => {
@@ -120,12 +212,11 @@ export const Settings: React.FC<SettingsProps> = ({ selectedUniverse }) => {
       await apiFetch('/api/data/import', {
         method: 'POST',
         body: JSON.stringify({
-          mode: 'OHLCV_30M',
-          filename: csvFile.name,
-          csvContent: content,
+          datasetType: '30M_CSV',
+          content,
         }),
       });
-      setStatusMsg(`Imported ${csvFile.name} into local SQLite.`);
+      setStatusMsg(`Imported ${csvFile.name} into local database.`);
       setCsvFile(null);
       await qc.invalidateQueries({ queryKey: ['v7-coverage'] });
     } catch (err) {
@@ -136,14 +227,18 @@ export const Settings: React.FC<SettingsProps> = ({ selectedUniverse }) => {
   };
 
   const cov = coverageQuery.data;
-  const sched = marketStatusQuery.data?.scheduler;
+  const storage = storageHealthQuery.data;
+  const audit = membershipAuditQuery.data;
+  const runs = runsQuery.data?.runs ?? [];
+  const sched = runsQuery.data?.scheduler;
+  const defaults = paramsQuery.data?.defaults;
 
   return (
     <div className="space-y-6">
       <div>
-        <h1 className="text-lg font-semibold text-slate-100">Settings, Data &amp; Diagnostics</h1>
+        <h1 className="text-lg font-semibold text-slate-100">Settings, Storage &amp; Diagnostics</h1>
         <p className="text-xs text-slate-400">
-          Manage backfill coverage, data providers, scheduler status, and V7 setup parameters.
+          Inspect storage health, official membership audit, durable scan runs, provider verification, and V7.1 setup parameters.
         </p>
       </div>
 
@@ -153,13 +248,268 @@ export const Settings: React.FC<SettingsProps> = ({ selectedUniverse }) => {
         </div>
       )}
 
-      {/* 1. Coverage & Backfill Diagnostics */}
+      {/* 1. Storage Health & Official Membership Audit */}
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+        <section className="rounded-lg border border-slate-800 bg-[#0F1522] p-4 space-y-3">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <Database className="w-4 h-4 text-sky-400" />
+              <h2 className="text-sm font-semibold text-slate-100">Storage Health &amp; Safety Flags</h2>
+            </div>
+            {storage && (
+              <span
+                className={`text-[11px] font-mono px-2 py-0.5 rounded border ${
+                  storage.status === 'HEALTHY'
+                    ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/40'
+                    : 'bg-amber-500/15 text-amber-300 border-amber-500/40'
+                }`}
+              >
+                {storage.status}
+              </span>
+            )}
+          </div>
+
+          <div className="rounded border border-slate-800 bg-[#121929] p-3 text-xs space-y-1.5 font-mono">
+            <div className="flex justify-between">
+              <span className="font-sans text-slate-400">Active Backend</span>
+              <span className="text-slate-100 uppercase">{storage?.backend ?? '—'}</span>
+            </div>
+            <div className="flex justify-between">
+              <span className="font-sans text-slate-400">Schema Version</span>
+              <span className="text-slate-200">v{storage?.schemaVersion ?? '—'}</span>
+            </div>
+            <div className="flex justify-between">
+              <span className="font-sans text-slate-400">Persistence Verified</span>
+              <span className={storage?.persistenceVerified ? 'text-emerald-300' : 'text-amber-300'}>
+                {storage?.persistenceVerified ? 'YES' : 'UNVERIFIED'}
+              </span>
+            </div>
+            <div className="flex justify-between">
+              <span className="font-sans text-slate-400">Live Entry Delivery</span>
+              <span className={storage?.liveEntryDeliveryEnabled ? 'text-emerald-300' : 'text-amber-300'}>
+                {storage?.liveEntryDeliveryEnabled ? 'ENABLED' : 'SUPPRESSED (DEV)'}
+              </span>
+            </div>
+            <div className="flex justify-between">
+              <span className="font-sans text-slate-400">PostgreSQL Target</span>
+              <span className="text-slate-300 truncate max-w-[220px]">
+                {storage?.postgresUrlRedacted ?? 'Not configured (SQLite active)'}
+              </span>
+            </div>
+          </div>
+
+          {(storage?.warnings ?? []).length > 0 && (
+            <div className="space-y-1">
+              {storage!.warnings.map((w, idx) => (
+                <div
+                  key={idx}
+                  className="rounded border border-amber-500/30 bg-amber-500/10 px-2.5 py-1.5 text-[11px] text-amber-200 flex items-start gap-1.5"
+                >
+                  <AlertTriangle className="w-3.5 h-3.5 text-amber-400 shrink-0 mt-0.5" />
+                  <span>{w}</span>
+                </div>
+              ))}
+            </div>
+          )}
+        </section>
+
+        <section className="rounded-lg border border-slate-800 bg-[#0F1522] p-4 space-y-3">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <ShieldCheck className="w-4 h-4 text-emerald-400" />
+              <h2 className="text-sm font-semibold text-slate-100">
+                Official Membership Audit ({selectedUniverse})
+              </h2>
+            </div>
+            <span className="text-[11px] font-mono text-slate-300">
+              {audit?.activeMembershipCount ?? 0} active
+              {audit?.expectedBounds
+                ? ` (bounds ${audit.expectedBounds.min}–${audit.expectedBounds.max})`
+                : ''}
+            </span>
+          </div>
+
+          {audit?.lastSnapshot ? (
+            <div className="rounded border border-slate-800 bg-[#121929] p-3 text-xs font-mono space-y-1.5">
+              <div className="flex justify-between">
+                <span className="font-sans text-slate-400">Latest Snapshot Status</span>
+                <span className="text-slate-100">
+                  {audit.lastSnapshot.validationStatus} · {audit.lastSnapshot.source}
+                </span>
+              </div>
+              <div className="flex justify-between">
+                <span className="font-sans text-slate-400">Raw → Accepted</span>
+                <span className="text-emerald-300">
+                  {audit.lastSnapshot.rawRowCount} → {audit.lastSnapshot.acceptedCount}
+                </span>
+              </div>
+              <div className="flex justify-between">
+                <span className="font-sans text-slate-400">Excluded / Dup / Renamed / Suspended</span>
+                <span className="text-slate-300">
+                  {audit.lastSnapshot.excludedCount} / {audit.lastSnapshot.duplicateCount} /{' '}
+                  {audit.lastSnapshot.renamedCount} / {audit.lastSnapshot.suspendedCount}
+                </span>
+              </div>
+              {audit.lastSnapshot.validationNotes && (
+                <div className="text-[11px] text-amber-300 font-sans pt-1">
+                  Notes: {audit.lastSnapshot.validationNotes}
+                </div>
+              )}
+            </div>
+          ) : (
+            <div className="rounded border border-slate-800 bg-[#121929] p-3 text-xs text-slate-300 space-y-1">
+              <div>
+                Active official members: <span className="font-mono text-emerald-300">{audit?.activeMembershipCount ?? 0}</span>
+                {audit?.meta?.source ? ` · Source: ${audit.meta.source}` : ''}
+              </div>
+              {audit?.meta?.lastVerifiedAt && (
+                <div className="text-[11px] text-slate-400">
+                  Last verified: {formatIstShort(audit.meta.lastVerifiedAt)}
+                  {audit.meta.isOfficialVerified ? ' (Verified)' : ' (Unverified)'}
+                </div>
+              )}
+            </div>
+          )}
+
+          {(audit?.nonAcceptedSample ?? []).length > 0 && (
+            <div className="max-h-28 overflow-y-auto rounded border border-slate-800 text-[11px] font-mono">
+              <table className="w-full text-left border-collapse">
+                <thead className="bg-[#121929] text-slate-400">
+                  <tr>
+                    <th className="py-1 px-2">Symbol</th>
+                    <th className="py-1 px-2">Disposition</th>
+                    <th className="py-1 px-2">Reason</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-800/80">
+                  {audit!.nonAcceptedSample.slice(0, 12).map((row, idx) => (
+                    <tr key={`${row.rawSymbol}-${idx}`}>
+                      <td className="py-1 px-2 text-slate-200">{row.rawSymbol}</td>
+                      <td className="py-1 px-2 text-amber-300">{row.disposition}</td>
+                      <td className="py-1 px-2 text-slate-400 font-sans">{row.reason ?? '—'}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </section>
+      </div>
+
+      {/* 2. Durable Scan Runs & Scheduler Heartbeat */}
+      <section className="rounded-lg border border-slate-800 bg-[#0F1522] p-4 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <Activity className="w-4 h-4 text-emerald-400" />
+            <h2 className="text-sm font-semibold text-slate-100">
+              Durable Scan Runs &amp; Scheduler Heartbeat ({selectedUniverse})
+            </h2>
+          </div>
+          <div className="flex items-center gap-3 text-xs">
+            <span className="font-mono text-slate-400">
+              Heartbeat: {formatIstShort(sched?.heartbeat?.lastHeartbeatAt ?? sched?.lastHeartbeatAt)} · Backlog:{' '}
+              {sched?.backlogCount ?? 0}
+            </span>
+            <button
+              type="button"
+              onClick={() => handleToggleAuto(!sched?.enabled)}
+              className={`px-2.5 py-0.5 rounded font-medium border ${
+                sched?.enabled
+                  ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40'
+                  : 'bg-slate-800 text-slate-400 border-slate-700'
+              }`}
+            >
+              Auto 30M: {sched?.enabled ? 'Enabled' : 'Paused'}
+            </button>
+          </div>
+        </div>
+
+        <div className="overflow-x-auto rounded border border-slate-800">
+          <table className="w-full text-left text-xs border-collapse">
+            <thead className="bg-[#121929] text-slate-400">
+              <tr>
+                <th className="py-2 px-3">Run ID</th>
+                <th className="py-2 px-3">Mode</th>
+                <th className="py-2 px-3">Status</th>
+                <th className="py-2 px-3 text-right">Analyzed / Blocked / Pend</th>
+                <th className="py-2 px-3">Started</th>
+                <th className="py-2 px-3 text-right">Action</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-800/80 font-mono">
+              {runs.length === 0 ? (
+                <tr>
+                  <td colSpan={6} className="py-4 px-3 text-center text-slate-400 font-sans">
+                    No durable V7 scan runs recorded for {selectedUniverse} yet.
+                  </td>
+                </tr>
+              ) : (
+                runs.map((r) => (
+                  <tr key={r.runId}>
+                    <td className="py-1.5 px-3 text-slate-200">{r.runId}</td>
+                    <td className="py-1.5 px-3 text-slate-400">{r.mode}</td>
+                    <td className="py-1.5 px-3">
+                      <span
+                        className={
+                          r.status === 'COMPLETED' && r.isCompleteSnapshot
+                            ? 'text-emerald-300'
+                            : r.status === 'RUNNING'
+                              ? 'text-sky-300'
+                              : 'text-amber-300'
+                        }
+                      >
+                        {r.status}
+                        {r.isCompleteSnapshot ? ' ✓' : ''}
+                      </span>
+                    </td>
+                    <td className="py-1.5 px-3 text-right text-slate-300">
+                      {r.partitionCounts?.analyzed ?? r.analyzedCount ?? 0} /{' '}
+                      {r.partitionCounts?.terminalBlocked ??
+                        (r.blockedCount ?? 0) + (r.terminalErrorCount ?? 0)}{' '}
+                      /{' '}
+                      {(r.partitionCounts?.pending ?? r.pendingCount ?? 0) +
+                        (r.partitionCounts?.retryDue ?? r.retryDueCount ?? 0)}
+                    </td>
+                    <td className="py-1.5 px-3 text-slate-400">{formatIstShort(r.startedAt)}</td>
+                    <td className="py-1.5 px-3 text-right">
+                      {(r.status === 'RUNNING' || r.status === 'PENDING') && (
+                        <button
+                          type="button"
+                          disabled={runActionBusy === r.runId}
+                          onClick={() => handleRunAction(r.runId, 'cancel')}
+                          className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-rose-500/40 bg-rose-500/10 text-rose-300 hover:bg-rose-500/20"
+                        >
+                          <Square className="w-2.5 h-2.5" /> Cancel
+                        </button>
+                      )}
+                      {(r.status === 'PARTIAL' || r.status === 'CANCELLED' || r.status === 'FAILED') && (
+                        <button
+                          type="button"
+                          disabled={runActionBusy === r.runId}
+                          onClick={() => handleRunAction(r.runId, 'resume')}
+                          className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-sky-500/40 bg-sky-500/10 text-sky-300 hover:bg-sky-500/20"
+                        >
+                          <Play className="w-2.5 h-2.5" /> Resume
+                        </button>
+                      )}
+                    </td>
+                  </tr>
+                ))
+              )}
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      {/* 3. Coverage & Backfill Diagnostics */}
       <section className="rounded-lg border border-slate-800 bg-[#0F1522] p-4 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
-            <h2 className="text-sm font-semibold text-slate-100">Coverage &amp; Backfill Diagnostics</h2>
+            <h2 className="text-sm font-semibold text-slate-100">
+              Coverage &amp; Backfill Diagnostics ({selectedUniverse})
+            </h2>
             <p className="text-xs text-slate-400">
-              Exact available vs required bars per timeframe. Newly listed, delayed, stale, and missing history are separated explicitly.
+              Exact available vs required bars per timeframe. Newly listed, delayed, stale, internal gaps, and missing history are separated explicitly.
             </p>
           </div>
           <button
@@ -204,7 +554,7 @@ export const Settings: React.FC<SettingsProps> = ({ selectedUniverse }) => {
           </div>
         </div>
 
-        <div className="overflow-x-auto max-h-72 overflow-y-auto rounded border border-slate-800">
+        <div className="overflow-x-auto max-h-64 overflow-y-auto rounded border border-slate-800">
           <table className="w-full text-left text-xs border-collapse">
             <thead className="bg-[#121929] text-slate-400 sticky top-0">
               <tr>
@@ -248,21 +598,34 @@ export const Settings: React.FC<SettingsProps> = ({ selectedUniverse }) => {
         </div>
       </section>
 
-      {/* 2. Data & APIs / Provider Health + CSV Import */}
+      {/* 4. Data & APIs / Provider Health + CSV Import */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
         <section className="rounded-lg border border-slate-800 bg-[#0F1522] p-4 space-y-3">
-          <h2 className="text-sm font-semibold text-slate-100">Data &amp; APIs — Provider Health</h2>
+          <div className="flex items-center justify-between gap-2">
+            <h2 className="text-sm font-semibold text-slate-100">Data &amp; APIs — Provider Health</h2>
+            <button
+              type="button"
+              disabled={probingProviders}
+              onClick={handleLiveProviderProbe}
+              className="inline-flex items-center gap-1 px-2.5 py-1 text-xs rounded border border-slate-700 bg-slate-800 hover:bg-slate-700 disabled:opacity-50 text-slate-200"
+            >
+              <RefreshCw className={`w-3 h-3 ${probingProviders ? 'animate-spin' : ''}`} />
+              Live Probe
+            </button>
+          </div>
           <div className="space-y-2 text-xs">
             {(providersQuery.data?.providers ?? []).map((p, idx) => (
               <div
-                key={p.id ?? p.name ?? `provider-${idx}`}
-                className="flex items-center justify-between gap-2 rounded border border-slate-800 bg-[#121929] px-3 py-2"
+                key={p.providerId ?? p.id ?? p.name ?? `provider-${idx}`}
+                className="flex items-start justify-between gap-2 rounded border border-slate-800 bg-[#121929] px-3 py-2"
               >
-                <div>
+                <div className="min-w-0">
                   <div className="font-medium text-slate-200">{p.name}</div>
-                  {p.notes && <div className="text-[11px] text-slate-400">{p.notes}</div>}
+                  {p.message && <div className="text-[11px] text-slate-400 mt-0.5">{p.message}</div>}
                 </div>
-                <span className="font-mono text-[11px] px-2 py-0.5 rounded bg-slate-800 text-slate-300">
+                <span
+                  className={`font-mono text-[10px] px-2 py-0.5 rounded border shrink-0 ${providerStatusBadge(p.status)}`}
+                >
                   {p.status}
                 </span>
               </div>
@@ -272,39 +635,26 @@ export const Settings: React.FC<SettingsProps> = ({ selectedUniverse }) => {
 
         <section className="rounded-lg border border-slate-800 bg-[#0F1522] p-4 space-y-4">
           <div>
-            <h2 className="text-sm font-semibold text-slate-100">Scheduler &amp; Local CSV Import</h2>
+            <h2 className="text-sm font-semibold text-slate-100">Local 30M OHLCV CSV Import</h2>
             <p className="text-xs text-slate-400">
-              Automated 30M NSE schedule runs server-side aligned to Asia/Kolkata session slots.
+              Import verified completed NSE 30M bars (09:15–15:30 IST). Incomplete or out-of-session ticks are strictly rejected.
             </p>
           </div>
-          <div className="rounded border border-slate-800 bg-[#121929] p-3 text-xs space-y-1.5">
-            <div className="flex items-center justify-between">
-              <span className="text-slate-400">Automated 30M Sync &amp; Scan</span>
-              <button
-                type="button"
-                onClick={() => handleToggleAuto(!sched?.enabled)}
-                className={`px-2.5 py-0.5 rounded font-medium ${
-                  sched?.enabled
-                    ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40'
-                    : 'bg-slate-800 text-slate-400 border border-slate-700'
-                }`}
-              >
-                {sched?.enabled ? 'Enabled' : 'Paused'}
-              </button>
-            </div>
-            <div className="flex justify-between font-mono text-[11px]">
-              <span className="text-slate-400 font-sans">Mode / Universe</span>
+
+          <div className="rounded border border-slate-800 bg-[#121929] p-3 text-xs space-y-1.5 font-mono">
+            <div className="flex justify-between">
+              <span className="font-sans text-slate-400">Scheduler Mode / Universe</span>
               <span className="text-slate-200">
                 {sched?.mode ?? 'internal'} · {sched?.universe ?? 'NIFTY_500'}
               </span>
             </div>
-            <div className="flex justify-between font-mono text-[11px]">
-              <span className="text-slate-400 font-sans">Last Sync</span>
-              <span className="text-slate-200">{formatIstShort(sched?.lastSyncAt)}</span>
-            </div>
-            <div className="flex justify-between font-mono text-[11px]">
-              <span className="text-slate-400 font-sans">Next Slot</span>
+            <div className="flex justify-between">
+              <span className="font-sans text-slate-400">Next Scheduled Slot</span>
               <span className="text-slate-200">{sched?.nextScheduledSync?.istLabel ?? '—'}</span>
+            </div>
+            <div className="flex justify-between">
+              <span className="font-sans text-slate-400">Last Heartbeat Status</span>
+              <span className="text-slate-200">{sched?.heartbeat?.lastStatus ?? '—'}</span>
             </div>
           </div>
 
@@ -329,14 +679,14 @@ export const Settings: React.FC<SettingsProps> = ({ selectedUniverse }) => {
         </section>
       </div>
 
-      {/* 3. V7 Setup Parameters */}
+      {/* 5. V7.1 Setup Parameters */}
       {paramDraft && (
         <section className="rounded-lg border border-slate-800 bg-[#0F1522] p-4 space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div>
-              <h2 className="text-sm font-semibold text-slate-100">V7 Setup Parameters</h2>
+              <h2 className="text-sm font-semibold text-slate-100">V7.1 Setup &amp; Risk Parameters</h2>
               <p className="text-xs text-slate-400">
-                Tune decision thresholds cleanly without altering the six preserved source indicators.
+                Tune decision thresholds cleanly without altering the six preserved source indicators. Highlighted fields differ from V7.1 defaults.
               </p>
             </div>
             <div className="flex items-center gap-2">
@@ -363,31 +713,47 @@ export const Settings: React.FC<SettingsProps> = ({ selectedUniverse }) => {
             {(
               [
                 ['minOatTrendCount', 'Min OAT Trend (out of 8)', 1],
+                ['minRewardToRisk', 'Min Reward : Risk (R)', 0.1],
+                ['maxRiskPct', 'Max Initial Risk (%)', 0.5],
+                ['stopBufferAtrMultiple', 'Stop Buffer (ATR)', 0.05],
                 ['maxEma50ExtensionPct', 'Max EMA50 Extension (%)', 0.5],
                 ['tightBaseMaxDistanceToPivotPct', 'Tight Base Max Dist (%)', 0.5],
                 ['pullbackMaxAtrFromEma21', 'Pullback Max ATR vs EMA21', 0.1],
                 ['triggerMinRoomLeftPct', 'Min Room Left to Pivot (%)', 0.1],
                 ['triggerMinVolMultiple', 'Min 30M Vol Multiple', 0.05],
                 ['setupExpirySessions', 'Setup Expiry (NSE Sessions)', 1],
-                ['maxRiskPct', 'Max Initial Risk (%)', 0.5],
+                ['nseTickSize', 'NSE Tick Size (₹)', 0.05],
+                ['priceDiscrepancyWarnPct', 'Price Discrepancy Warn (%)', 0.5],
               ] as Array<[keyof V7SetupParams, string, number]>
-            ).map(([key, label, step]) => (
-              <div key={key}>
-                <label className="block text-slate-400 mb-1">{label}</label>
-                <input
-                  type="number"
-                  step={step}
-                  value={Number(paramDraft[key])}
-                  onChange={(e) =>
-                    setParamDraft({
-                      ...paramDraft,
-                      [key]: Number(e.target.value),
-                    })
-                  }
-                  className="w-full rounded border border-slate-700 bg-[#0B0F17] px-2.5 py-1.5 text-slate-100 font-mono"
-                />
-              </div>
-            ))}
+            ).map(([key, label, step]) => {
+              const val = Number(paramDraft[key] ?? 0);
+              const defVal = defaults ? Number(defaults[key] ?? 0) : val;
+              const isOverridden = Math.abs(val - defVal) > 1e-6;
+              return (
+                <div key={key}>
+                  <label className="flex items-center justify-between text-slate-400 mb-1">
+                    <span>{label}</span>
+                    {isOverridden && (
+                      <span className="text-[10px] font-mono text-amber-300">def {defVal}</span>
+                    )}
+                  </label>
+                  <input
+                    type="number"
+                    step={step}
+                    value={val}
+                    onChange={(e) =>
+                      setParamDraft({
+                        ...paramDraft,
+                        [key]: Number(e.target.value),
+                      })
+                    }
+                    className={`w-full rounded border px-2.5 py-1.5 text-slate-100 font-mono bg-[#0B0F17] ${
+                      isOverridden ? 'border-amber-500/60' : 'border-slate-700'
+                    }`}
+                  />
+                </div>
+              );
+            })}
           </div>
         </section>
       )}

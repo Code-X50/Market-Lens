@@ -142,7 +142,7 @@ const Shell: React.FC<{ onLogout: () => void }> = ({ onLogout }) => {
     try {
       await apiFetch('/api/v7/sync-and-scan', {
         method: 'POST',
-        body: JSON.stringify({ universeId: selectedUniverse, maxSymbols: 50 }),
+        body: JSON.stringify({ universeId: selectedUniverse }),
       });
       await qc.invalidateQueries({ queryKey: ['v7-dashboard'] });
       await qc.invalidateQueries({ queryKey: ['v7-scanner'] });

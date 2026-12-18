@@ -857,12 +857,13 @@ export class DataCedarProvider implements MarketDataProvider {
       };
     }
 
+    const verified = Boolean(this.verifiedAt || this.lastSuccessAt);
     return {
       providerId: this.id,
       name: this.name,
       enabled: true,
       configured: true,
-      status: this.verifiedAt ? 'CONNECTION_VERIFIED' : 'READY',
+      status: verified ? 'CONNECTION_VERIFIED' : 'CONFIGURED_UNVERIFIED',
       quotaLimit: null,
       quotaRemaining: null,
       latestAvailableSession: null,
@@ -872,9 +873,9 @@ export class DataCedarProvider implements MarketDataProvider {
       last429At: this.last429At,
       lastSuccessAt: this.lastSuccessAt,
       capabilities: this.capabilities,
-      message: this.verifiedAt
-        ? `Key verified (${this.verifiedAt}). ${this.capabilities.tierNote}`
-        : `Configured (unprobed). ${this.capabilities.tierNote}`,
+      message: verified
+        ? `Key verified (${this.verifiedAt ?? this.lastSuccessAt}). ${this.capabilities.tierNote}`
+        : `Configured (unverified — no live probe succeeded yet). ${this.capabilities.tierNote}`,
       checkedAt,
     };
   }

@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { SQLITE_SCHEMA_SQL } from './schema.ts';
+import { resolveStorageConfig } from './storage.ts';
 import type { IndicatorConfigBundle, OpportunityQualityWeights, RankingConfig } from '../types.ts';
 
 export const DEFAULT_OPPORTUNITY_WEIGHTS: OpportunityQualityWeights = {
@@ -340,10 +341,19 @@ function runSafeMigrations(db: DatabaseSync): void {
     CREATE INDEX IF NOT EXISTS idx_v6_backtest_created ON v6_backtest_runs(created_at DESC);
   `);
 
-  // Strictly additive, non-destructive MarketLens V7 tables & columns
+  // Strictly additive, non-destructive MarketLens V7 & V7.1 tables & columns
+  ensureColumnExists(db, 'instruments', 'listing_date', 'TEXT');
   ensureColumnExists(db, 'v6_research_positions', 'is_simulation', 'INTEGER NOT NULL DEFAULT 0');
+  ensureColumnExists(db, 'v6_research_positions', 'trailing_stop_effective_at', 'TEXT');
+  ensureColumnExists(db, 'v6_research_positions', 'stop_history_json', 'TEXT');
 
   db.exec(`
+    CREATE TABLE IF NOT EXISTS schema_migrations (
+      version INTEGER PRIMARY KEY,
+      name TEXT NOT NULL,
+      applied_at TEXT NOT NULL
+    );
+
     CREATE TABLE IF NOT EXISTS v7_setups (
       id TEXT PRIMARY KEY,
       symbol TEXT NOT NULL,
@@ -416,6 +426,31 @@ function runSafeMigrations(db: DatabaseSync): void {
     );
     CREATE INDEX IF NOT EXISTS idx_v7_alerts_time ON v7_alerts(created_at DESC);
 
+    CREATE TABLE IF NOT EXISTS v7_alert_outbox (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      recipient TEXT NOT NULL DEFAULT 'default',
+      instrument_id TEXT NOT NULL,
+      setup_id TEXT NOT NULL DEFAULT '',
+      transition_type TEXT NOT NULL,
+      dedupe_key TEXT NOT NULL UNIQUE,
+      symbol TEXT NOT NULL,
+      alert_type TEXT NOT NULL,
+      title TEXT NOT NULL,
+      message TEXT NOT NULL,
+      event_time TEXT NOT NULL,
+      price REAL,
+      trigger_price REAL,
+      resistance_price REAL,
+      invalidation_price REAL,
+      delivery_status TEXT NOT NULL DEFAULT 'SUPPRESSED_DEV',
+      is_simulated INTEGER NOT NULL DEFAULT 0,
+      payload_json TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      UNIQUE(recipient, instrument_id, setup_id, transition_type)
+    );
+    CREATE INDEX IF NOT EXISTS idx_v7_outbox_status ON v7_alert_outbox(delivery_status, created_at DESC);
+
     CREATE TABLE IF NOT EXISTS v7_coverage_diagnostics (
       instrument_id TEXT NOT NULL,
       symbol TEXT NOT NULL,
@@ -454,7 +489,163 @@ function runSafeMigrations(db: DatabaseSync): void {
       params_json TEXT NOT NULL,
       created_at TEXT NOT NULL
     );
+
+    CREATE TABLE IF NOT EXISTS universe_membership_snapshots (
+      snapshot_id TEXT PRIMARY KEY,
+      universe_id TEXT NOT NULL,
+      source TEXT NOT NULL,
+      effective_date TEXT NOT NULL,
+      raw_row_count INTEGER NOT NULL DEFAULT 0,
+      accepted_count INTEGER NOT NULL DEFAULT 0,
+      excluded_count INTEGER NOT NULL DEFAULT 0,
+      duplicate_count INTEGER NOT NULL DEFAULT 0,
+      renamed_count INTEGER NOT NULL DEFAULT 0,
+      unmapped_count INTEGER NOT NULL DEFAULT 0,
+      suspended_count INTEGER NOT NULL DEFAULT 0,
+      validation_status TEXT NOT NULL,
+      validation_notes TEXT,
+      raw_csv_sha256 TEXT,
+      is_active INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_uni_snap_active ON universe_membership_snapshots(universe_id, is_active, created_at DESC);
+
+    CREATE TABLE IF NOT EXISTS universe_membership_snapshot_rows (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      snapshot_id TEXT NOT NULL,
+      universe_id TEXT NOT NULL,
+      raw_symbol TEXT NOT NULL,
+      canonical_symbol TEXT NOT NULL,
+      instrument_id TEXT,
+      company_name TEXT,
+      industry TEXT,
+      series TEXT,
+      isin TEXT,
+      disposition TEXT NOT NULL,
+      reason TEXT,
+      raw_row_json TEXT,
+      created_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_uni_snap_rows_snap ON universe_membership_snapshot_rows(snapshot_id, disposition);
+
+    CREATE TABLE IF NOT EXISTS v7_scan_runs (
+      run_id TEXT PRIMARY KEY,
+      mode TEXT NOT NULL,
+      universe_id TEXT NOT NULL,
+      membership_snapshot_id TEXT,
+      target_candle TEXT NOT NULL,
+      config_version INTEGER NOT NULL DEFAULT 1,
+      status TEXT NOT NULL,
+      requested_timeframes_json TEXT NOT NULL,
+      total_symbols INTEGER NOT NULL DEFAULT 0,
+      pending_count INTEGER NOT NULL DEFAULT 0,
+      running_count INTEGER NOT NULL DEFAULT 0,
+      retry_due_count INTEGER NOT NULL DEFAULT 0,
+      analyzed_count INTEGER NOT NULL DEFAULT 0,
+      blocked_count INTEGER NOT NULL DEFAULT 0,
+      terminal_error_count INTEGER NOT NULL DEFAULT 0,
+      daily_synced INTEGER NOT NULL DEFAULT 0,
+      daily_skipped_fresh INTEGER NOT NULL DEFAULT 0,
+      daily_failed INTEGER NOT NULL DEFAULT 0,
+      intraday_30m_synced INTEGER NOT NULL DEFAULT 0,
+      intraday_30m_failed INTEGER NOT NULL DEFAULT 0,
+      watch_eligible_count INTEGER NOT NULL DEFAULT 0,
+      trigger_eligible_count INTEGER NOT NULL DEFAULT 0,
+      is_complete_snapshot INTEGER NOT NULL DEFAULT 0,
+      started_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      completed_at TEXT,
+      message TEXT,
+      error_summary TEXT
+    );
+    CREATE INDEX IF NOT EXISTS idx_v7_scan_runs_uni_status ON v7_scan_runs(universe_id, status, started_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_v7_scan_runs_complete ON v7_scan_runs(universe_id, is_complete_snapshot, completed_at DESC);
+
+    CREATE TABLE IF NOT EXISTS v7_scan_work_items (
+      run_id TEXT NOT NULL,
+      instrument_id TEXT NOT NULL,
+      symbol TEXT NOT NULL,
+      scope_type TEXT NOT NULL DEFAULT 'UNIVERSE',
+      state TEXT NOT NULL,
+      requested_timeframes_json TEXT NOT NULL,
+      processed_timeframes_json TEXT NOT NULL DEFAULT '[]',
+      worker_id TEXT,
+      lease_expires_at TEXT,
+      attempt_count INTEGER NOT NULL DEFAULT 0,
+      last_attempt_at TEXT,
+      last_success_at TEXT,
+      next_retry_at TEXT,
+      provider TEXT,
+      failure_category TEXT,
+      failure_detail TEXT,
+      evaluated_status TEXT,
+      watch_eligible INTEGER NOT NULL DEFAULT 0,
+      trigger_eligible INTEGER NOT NULL DEFAULT 0,
+      updated_at TEXT NOT NULL,
+      PRIMARY KEY (run_id, instrument_id)
+    );
+    CREATE INDEX IF NOT EXISTS idx_v7_work_run_state ON v7_scan_work_items(run_id, state, next_retry_at);
+
+    CREATE TABLE IF NOT EXISTS v7_run_evaluations (
+      run_id TEXT NOT NULL,
+      universe_id TEXT NOT NULL,
+      membership_snapshot_id TEXT,
+      target_candle TEXT NOT NULL,
+      config_version INTEGER NOT NULL DEFAULT 1,
+      instrument_id TEXT NOT NULL,
+      symbol TEXT NOT NULL,
+      processing_outcome TEXT NOT NULL,
+      dashboard_group TEXT NOT NULL,
+      status TEXT NOT NULL,
+      setup_type TEXT NOT NULL,
+      early_opportunity_score REAL NOT NULL DEFAULT 0,
+      trend_strength REAL NOT NULL DEFAULT 0,
+      watch_eligible INTEGER NOT NULL DEFAULT 0,
+      trigger_eligible INTEGER NOT NULL DEFAULT 0,
+      is_cached_snapshot INTEGER NOT NULL DEFAULT 0,
+      evaluated_at TEXT NOT NULL,
+      payload_json TEXT NOT NULL,
+      PRIMARY KEY (run_id, instrument_id)
+    );
+    CREATE INDEX IF NOT EXISTS idx_v7_run_eval_uni ON v7_run_evaluations(run_id, dashboard_group, early_opportunity_score DESC);
+
+    CREATE TABLE IF NOT EXISTS v7_scheduler_heartbeats (
+      worker_id TEXT PRIMARY KEY,
+      last_heartbeat_at TEXT NOT NULL,
+      last_cycle_started_at TEXT,
+      last_cycle_completed_at TEXT,
+      last_success_at TEXT,
+      next_due_at TEXT,
+      backlog_count INTEGER NOT NULL DEFAULT 0,
+      last_status TEXT NOT NULL,
+      last_error TEXT,
+      details_json TEXT
+    );
   `);
+
+  // Additive V7.1 columns on v7_setups
+  ensureColumnExists(db, 'v7_setups', 'instrument_id', 'TEXT');
+  ensureColumnExists(db, 'v7_setups', 'pivot_origin', 'TEXT');
+  ensureColumnExists(db, 'v7_setups', 'source_confirmation_time', 'TEXT');
+  ensureColumnExists(db, 'v7_setups', 'reference_atr', 'REAL');
+  ensureColumnExists(db, 'v7_setups', 'arming_time', 'TEXT');
+  ensureColumnExists(db, 'v7_setups', 'last_processed_bar', 'TEXT');
+  ensureColumnExists(db, 'v7_setups', 'first_crossing_bar', 'TEXT');
+  ensureColumnExists(db, 'v7_setups', 'first_crossing_outcome', 'TEXT');
+  ensureColumnExists(db, 'v7_setups', 'first_crossing_reason', 'TEXT');
+  ensureColumnExists(db, 'v7_setups', 'breakout_event_time', 'TEXT');
+  ensureColumnExists(db, 'v7_setups', 'is_ambiguous', 'INTEGER NOT NULL DEFAULT 0');
+  ensureColumnExists(db, 'v7_setups', 'qualifying_paths_json', 'TEXT');
+  ensureColumnExists(db, 'v7_setups', 'watch_only_incomplete', 'INTEGER NOT NULL DEFAULT 0');
+
+  // Record versioned migration markers idempotently
+  const recordMig = db.prepare(
+    `INSERT OR IGNORE INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)`
+  );
+  const migNow = new Date().toISOString();
+  recordMig.run(1, 'v7_initial_tables', migNow);
+  recordMig.run(2, 'v7_1_setup_lifecycle_and_outbox', migNow);
+  recordMig.run(3, 'v7_1_membership_snapshots_and_durable_scan_runs', migNow);
 
   // Fix legacy daily scan_jobs that received an intraday default column value during earlier migration.
   db.prepare(`
@@ -494,7 +685,13 @@ function runSafeMigrations(db: DatabaseSync): void {
 }
 
 export function getDbPath(): string {
-  return path.resolve(process.env.SQLITE_PATH || './data/marketlens.db');
+  const cfg = resolveStorageConfig();
+  if (cfg.backend === 'postgres') {
+    throw new Error(
+      'DB_BACKEND=postgres is active; SQLite getDbPath() cannot be used as the primary database.'
+    );
+  }
+  return cfg.sqlitePath ?? path.resolve('./data/marketlens.db');
 }
 
 export function getDb(): DatabaseSync {
@@ -647,16 +844,16 @@ function seedDefaults(db: DatabaseSync): void {
     'Yahoo Finance (30M OHLCV & ^NSEI Benchmark)',
     process.env.ENABLE_YAHOO_FINANCE === 'false' ? 0 : 1,
     1,
-    'READY',
+    process.env.ENABLE_YAHOO_FINANCE === 'false' ? 'DISABLED' : 'CONFIGURED_UNVERIFIED',
     null,
-    'Unofficial personal research adapter; provides native NSE 30M equity (.NS) and Nifty 50 (^NSEI) 30M bars (~58d lookback, ~500 bars).'
+    'Unofficial personal research adapter; provides native NSE 30M equity (.NS) and Nifty 50 (^NSEI) 30M bars (~58d lookback). Status becomes VERIFIED only after a live request succeeds.'
   );
   srcStmt.run(
     'DATACEDAR',
     'DataCedar (NSE 15m/1m → 30M Rollup)',
     process.env.DATACEDAR_API_KEY ? 1 : 0,
     2,
-    process.env.DATACEDAR_API_KEY ? 'READY' : 'KEY_NOT_CONFIGURED',
+    process.env.DATACEDAR_API_KEY ? 'CONFIGURED_UNVERIFIED' : 'KEY_NOT_CONFIGURED',
     null,
     'Official NSE 15m/1m bars aggregated to canonical 30M via api.datacedar.com/v3 (Explorer free tier: 1 req/sec, 3 symbols/batch, 7-day intraday history).'
   );
@@ -665,7 +862,7 @@ function seedDefaults(db: DatabaseSync): void {
     'IndianAPI (NSE Intraday 5m/1m → 30M Rollup)',
     process.env.INDIANAPI_API_KEY ? 1 : 0,
     3,
-    process.env.INDIANAPI_API_KEY ? 'READY' : 'KEY_NOT_CONFIGURED',
+    process.env.INDIANAPI_API_KEY ? 'CONFIGURED_UNVERIFIED' : 'KEY_NOT_CONFIGURED',
     null,
     'Verified free-tier NSE API (indianapi.in; requires INDIANAPI_API_KEY, 20 req/min, max 2 concurrent). Validates full OHLCV before 30M rollup.'
   );
@@ -674,7 +871,7 @@ function seedDefaults(db: DatabaseSync): void {
     'TejHQ (NSE Daily Reference & Universe)',
     1,
     4,
-    'READY',
+    'CONFIGURED_UNVERIFIED',
     1000,
     'Daily EOD NSE equity OHLCV, market snapshots, corporate actions, and universe discovery. Never used for 30M candles.'
   );
@@ -682,8 +879,8 @@ function seedDefaults(db: DatabaseSync): void {
     'EODHD',
     'EODHD (Daily Reference Only)',
     process.env.EODHD_API_KEY ? 1 : 0,
-    4,
-    process.env.EODHD_API_KEY ? 'READY' : 'KEY_NOT_CONFIGURED',
+    5,
+    process.env.EODHD_API_KEY ? 'CONFIGURED_UNVERIFIED' : 'KEY_NOT_CONFIGURED',
     20,
     'Optional daily-only EOD reference (requires EODHD_API_KEY; free tier 20 calls/day). Never used for 30M candles.'
   );
@@ -691,17 +888,26 @@ function seedDefaults(db: DatabaseSync): void {
     'ALPHA_VANTAGE',
     'Alpha Vantage (Daily Validation Only)',
     process.env.ALPHA_VANTAGE_API_KEY ? 1 : 0,
-    5,
-    process.env.ALPHA_VANTAGE_API_KEY ? 'READY' : 'KEY_NOT_CONFIGURED',
+    6,
+    process.env.ALPHA_VANTAGE_API_KEY ? 'CONFIGURED_UNVERIFIED' : 'KEY_NOT_CONFIGURED',
     25,
     'Limited daily validation adapter (requires ALPHA_VANTAGE_API_KEY; 25 calls/day). Never used for 30M candles.'
+  );
+  srcStmt.run(
+    'BHARATSTOCK',
+    'BharatStock (Unconnected)',
+    0,
+    7,
+    'UNCONNECTED',
+    null,
+    'No BharatStock API adapter or credentials are connected in this build. Marked UNCONNECTED honestly until a real provider adapter is implemented and verified.'
   );
   srcStmt.run(
     'CSV_IMPORT',
     '30M / Sub-30M CSV, Parquet & HF Minute Archive',
     1,
-    6,
-    'READY',
+    8,
+    'LOCAL_AVAILABLE',
     null,
     'Local upload of 30M CSV/Parquet, 1m/5m/15m CSV (NSE 09:15 30M rollup), HuggingFace minute-to-30M warmup, and TradingView 30M parity CSV.'
   );

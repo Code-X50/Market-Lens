@@ -1,0 +1,39 @@
+# MarketLens V7.1 Repair Status
+
+**Audited Baseline Reference**: `Code-X50/Market-Lens` (`d937fe4d234fae2169aac414489426d53c6b863c`)
+**Runtime Verified**: Node `v22.24.0`, Bun `1.4.5`, Vite `8.4.4`, TypeScript `7.0.2`
+
+## Phase Progress
+- [x] **Phase 0**: Inspected full codebase (`src/`, `server/`, `scripts/`, `tests/`), reproduced audited defects with regression tests for Bug A (50-symbol truncation on `Q001..Q500`) and Bug B (`TIMINGTEST` R:R ~0.73 rejection + valid positive control).
+- [x] **Phase 1**: Single deterministic entry decision (`server/quant/v7/evaluator.ts`), pre-state risk enforcement (`computePreDecisionRisk`, raw unrounded R:R, `maxAllowedEntryPrice`, `revalidateEntryAtDelivery`), common injected `now` clock across 1D/1W/2H/30M aggregation, chronological 30M bar-by-bar replay with missing-slot & ambiguity guards, Watch vs Live-Trigger separation (`coverage.ts`), atomic single-transaction persistence (`v7_alert_outbox`, separate dedupe keys, monotonic trailing stops, independent exit monitoring).
+- [x] **Phase 2**: Storage backend abstraction (`server/database/storage.ts`, `server/database/pg.ts`, `server/database/db.ts`, `scripts/migrate-sqlite-to-pg.ts` dry-run verified), official membership ingestion with per-index bounds, CSV disposition auditing, `<= 20%` churn guard, and snapshot freezing (`server/universe/universes.ts`), complete removal of silent 50-symbol truncation, durable `v7_scan_runs` + `v7_scan_work_items` with active-run reuse, cancel/resume, and `UNIVERSE` vs `PRIORITY_EXTERNAL` isolation (`server/quant/v7/syncEngine.ts`).
+- [x] **Phase 3**: Unified NSE calendar (`getSession2hBucketsForDate` derived from canonical 30M session slots in `server/jobs/calendar.ts`), unified scheduler heartbeat & active-run coordination (`server/jobs/scheduler.ts`), startup crash recovery (`recoverInterruptedV7Runs` in `server.ts`), honest shared `ProviderManager` (never optimistic `READY` without live probe; `BHARATSTOCK` explicitly listed as `UNCONNECTED` and excluded from sync routing).
+- [x] **Phase 4**: V7.1 research defaults (`server/quant/v7/config.ts`), Trend Strength (sum=100) & Early Opportunity Score (sum=100) decomposition with explicit `unknown` flagging for missing market/sector inputs, scoped Universe Breadth & Sector Ranking with explicit `validCoverageCount / membershipCount` denominator and `<80%` `coverageNotice`, honest TradingView parity harness.
+- [x] **Phase 5**: Strictly read-only scoped LEFT JOIN Dashboard/Scanner/Coverage/Export routes (`server/routes/v7Routes.ts`), Scanner default `All Symbols` with server pagination, alphabetical A–Z range buttons, sort order, and formula-safe full filtered CSV export (`src/pages/MarketScanner.tsx`), Dashboard snapshot/partition/breadth/suppression strip (`src/pages/Dashboard.tsx`), Stock Details gated risk & score breakdown (`src/pages/StockDetails.tsx`), Settings Storage Health, Official Membership Audit, Durable Runs & Scheduler Heartbeat, Provider Health + Live Probe, CSV Import, and V7.1 Parameters diff (`src/pages/Settings.tsx`).
+- [x] **Phase 6**: Causal `scripts/eval-v7.ts` with CLI flags (`--symbol`, `--from`, `--to`, `--as-of`, `--anandrathi-dated`, `--skip-case-e`, `--json`), common injected clock across V6 & V7 replay, ESM `__dirname` fix in `vite.config.ts`, all 12 Acceptance Tests (`AT-01` through `AT-12`), and headless Chromium visual/interactive verification via `playwright-cli`.
+
+## Acceptance Test Coverage Map (12 / 12 Automated & Passing)
+- **AT-01** (`tests/v7/v7-acceptance-storage-runs.test.ts`): Fail-closed storage config validation, secret redaction, SQLite-to-Postgres dry-run migrator audit.
+- **AT-02** (`tests/v7/v7-acceptance-storage-runs.test.ts`): Official membership per-index bounds, CSV disposition audit, `>20%` churn rejection & retention of last good membership.
+- **AT-03** (`tests/v7/v7-acceptance-storage-runs.test.ts` + `tests/v7/v7-audit-repro.test.ts`): Durable 500-symbol run, crash/resume only remaining items, isolation of external priority symbols, ignoring legacy `maxSymbols: 50`.
+- **AT-04** (`tests/v7/v7-acceptance-pipeline-and-replay.test.ts`): Scheduler heartbeat & backlog persistence, active-run coordination, startup recovery (`recoverInterruptedV7Runs`), NSE 2H/30M calendar alignment, honest provider health (`CONFIGURED_UNVERIFIED` / `BHARATSTOCK: UNCONNECTED`).
+- **AT-05** (`tests/v7/v7-acceptance-storage-runs.test.ts`): Strictly read-only scoped GET `/api/v7/dashboard`, `/scanner`, `/coverage`, server pagination, formula-safe CSV export.
+- **AT-06** (`tests/v7/v7-acceptance-entry-and-coverage.test.ts`): Watch vs Trigger separation and intraday coverage blockers (missing slots, internal gap, stale 2H, non-final, future availability, cached snapshot).
+- **AT-07** (`tests/v7/v7-acceptance-entry-and-coverage.test.ts`): Exact positive control (`pivot 110`, `trigger 100`, `inv 98`, `R:R 3.0`), restart idempotency, and `"Triggered earlier"`.
+- **AT-08** (`tests/v7/v7-acceptance-entry-and-coverage.test.ts`): Single-variable rejection matrix, `0.73` R:R regression, exact R:R boundary, zero outbox records on rejection, delivery revalidation.
+- **AT-09** (`tests/v7/v7-acceptance-entry-and-coverage.test.ts`): Separate dedupe keys (setup vs entry vs exit), replay zero live alerts, monotonic trailing stop across scans/restart, independent exit monitoring.
+- **AT-10** (`tests/v7/v7-acceptance-pipeline-and-replay.test.ts`): Trend/Opportunity weight sum = 100, explicit `unknown` flagging on missing market/sector inputs, scoped breadth `coverageNotice`.
+- **AT-11** (`tests/v7/v7-acceptance-pipeline-and-replay.test.ts`): Read-only operational routes (`/storage-health`, `/membership-audit`, `/runs`), zero secret leakage, honest TradingView parity (`NOT_YET_VERIFIED`).
+- **AT-12** (`tests/v7/v7-acceptance-pipeline-and-replay.test.ts` + `scripts/eval-v7.ts`): Strict causal invariance (zero future leakage, zero live alerts) & honest dated `NSE:ANANDRATHI` verification.
+
+## Verification Evidence
+- `node --import tsx --test tests/*/*.test.ts`: **65 pass, 0 fail** (4 suites, 65 tests).
+- `npm run lint` (`tsc --noEmit`): **exit 0** (0 errors).
+- `npm run build` (`vite build`): **exit 0** (0 errors, 0 warnings after ESM `__dirname` fix in `vite.config.ts`).
+- `npx tsx scripts/migrate-sqlite-to-pg.ts --dry-run`: **exit 0** against `./data/marketlens.db` (69,356 rows audited).
+- `npx tsx scripts/eval-v7.ts --anandrathi-dated --skip-case-e`: **VERIFIED** on real NSE `ANANDRATHI` bars (`756` daily bars `2023-11-24..2026-12-17`, `13` real 30M bars on `2026-12-17`, `0` live alerts emitted): `2026-12-14` EOD `PREPARING` (`pivot ₹2474.90`, `maxEntry ₹2444.40`), `2026-12-15` `NEUTRAL`, `2026-12-16` `FAILED_BREAKOUT`, `2026-12-17` 09:45–10:15 IST `PREPARING` (`maxEntry ₹2415.75`), 10:45 IST jump to `₹2433.50` cleanly rejected by pre-decision risk guard (`riskValid=false`), 15:30 IST `FRESH_BREAKOUT` (`₹2509.00`).
+- Browser verification (`playwright-cli`, headless Chromium `1440x900`): Verified Dashboard, Market Scanner, Stock Details (`ANANDRATHI`), and Settings screens with 0 console errors and 0 warnings; caught and fixed real runtime breadth contract mismatch on Dashboard and membership audit field mismatch on Settings.
+
+## Honest External / Unverified Checks
+- **Live PostgreSQL Server (`DB_BACKEND=postgres`)**: **UNVERIFIED** — no live PostgreSQL instance (`DATABASE_URL`) is provisioned in this container. Structural schema/migration SQL, fail-closed config validation, secret redaction, and dry-run SQLite audit were verified; live PostgreSQL cutover requires configuring `DATABASE_URL` and running `npx tsx scripts/migrate-sqlite-to-pg.ts`.
+- **Live Paid Provider API Keys (`DATACEDAR`, `INDIANAPI`, `ALPHAVANTAGE`, `EODHD`, `BHARATSTOCK`)**: **UNVERIFIED / UNCONNECTED** — reported honestly in `/api/providers/status` (`CONFIGURED_UNVERIFIED`, `KEY_NOT_CONFIGURED`, or `BHARATSTOCK: UNCONNECTED`).

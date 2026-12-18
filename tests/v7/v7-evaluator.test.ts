@@ -277,14 +277,17 @@ test('Case A anti-mislabel regression: active daily breakout is NEVER classified
   );
 });
 
-test('Case C synthetic timing matrix: frozen PREPARING plan -> 30M EARLY_ENTRY below resistance -> RESISTANCE_TESTED / INVALIDATED / EXPIRED', () => {
+test('Case C synthetic timing matrix: low-R:R (~0.73) TIMINGTEST is rejected, valid R:R (>= 1.5) fires EARLY_ENTRY, and RESISTANCE_TESTED / INVALIDATED / EXPIRED work', () => {
   const dates = generateTradingDates(420, '2026-12-17');
   const bench = makeBenchmark(dates);
   const daily = makeUptrendDaily('TIMINGTEST', dates, { endConsolidationDays: 18 });
   const lastClose = daily[daily.length - 1].close;
 
-  // 1. Frozen ACTIVE plan below resistance
-  const plan: V7SetupPlan = {
+  // 1a. Phase 0 Audit Repro B (Negative Test):
+  // Original TIMINGTEST fixture: entry ~2569.74, resistance ~2666.23, stop ~2437.70
+  // -> reward ~96.49, risk ~132.04, reward/risk ~0.73 (< configured minimum).
+  // MUST NOT trigger EARLY_ENTRY and MUST emit 0 alert candidates when riskValid is false.
+  const lowRrPlan: V7SetupPlan = {
     id: 'TIMINGTEST:TIGHT_BASE:2026-12-16',
     symbol: 'TIMINGTEST',
     setupType: 'TIGHT_BASE',
@@ -300,14 +303,13 @@ test('Case C synthetic timing matrix: frozen PREPARING plan -> 30M EARLY_ENTRY b
     supportReference: Number((lastClose * 0.98).toFixed(2)),
     supportSource: 'DAILY_EMA21',
     roomToResistancePct: 4.48,
-    rewardToRisk: 1.0,
+    rewardToRisk: 0.73,
     triggeredAt: null,
     triggeredPrice: null,
     triggerCandleStart: null,
     invalidationReason: null,
   };
 
-  // Trigger bar clears nextTriggerLevel cleanly while staying >1.5% below mainPivot with strong close & volume
   const trigPrice = Number((lastClose * 1.012).toFixed(2));
   const m30Trigger = make30mFromDaily('TIMINGTEST', daily.slice(-30), {
     customLastBar: {
@@ -320,23 +322,71 @@ test('Case C synthetic timing matrix: frozen PREPARING plan -> 30M EARLY_ENTRY b
   });
 
   const now = new Date('2026-12-17T15:35:00+05:30');
-  const triggered = evaluateV7Symbol({
+  const rejectedLowRr = evaluateV7Symbol({
     symbol: 'TIMINGTEST',
     instrumentId: 'NSE:TIMINGTEST',
     candles1d: daily,
     candles30m: m30Trigger,
     benchmarkDaily: bench,
-    existingPlan: plan,
+    existingPlan: lowRrPlan,
     now,
     isReplayMode: true,
     isCachedSnapshot: false,
   });
 
+  assert.equal(rejectedLowRr.risk.riskValid, false, 'TIMINGTEST with R:R ~0.73 must fail risk validation');
+  assert.notEqual(
+    rejectedLowRr.status,
+    'EARLY_ENTRY',
+    'Invalid R:R (~0.73) must NEVER be promoted to EARLY_ENTRY'
+  );
+  assert.equal(
+    rejectedLowRr.alertCandidates.length,
+    0,
+    'Invalid R:R (~0.73) must NEVER create an alert candidate'
+  );
+
+  // 1b. Separate genuinely valid positive fixture (tight structural invalidation, R:R >= 2.0)
+  const validPlan: V7SetupPlan = {
+    ...lowRrPlan,
+    id: 'TIMINGTEST:TIGHT_BASE:2026-12-16:VALID',
+    nextTriggerLevel: Number((lastClose * 1.003).toFixed(2)),
+    mainPivot: Number((lastClose * 1.06).toFixed(2)),
+    invalidationLevel: Number((lastClose * 0.992).toFixed(2)),
+    supportReference: Number((lastClose * 0.995).toFixed(2)),
+    roomToResistancePct: 5.68,
+    rewardToRisk: 2.5,
+  };
+  const validTrigPrice = Number((lastClose * 1.006).toFixed(2));
+  const m30ValidTrigger = make30mFromDaily('TIMINGTEST', daily.slice(-30), {
+    customLastBar: {
+      open: Number((lastClose * 1.001).toFixed(2)),
+      high: Number((validTrigPrice * 1.001).toFixed(2)),
+      low: Number((lastClose * 0.999).toFixed(2)),
+      close: validTrigPrice,
+      volume: 120000,
+    },
+  });
+  const triggered = evaluateV7Symbol({
+    symbol: 'TIMINGTEST',
+    instrumentId: 'NSE:TIMINGTEST',
+    candles1d: daily,
+    candles30m: m30ValidTrigger,
+    benchmarkDaily: bench,
+    existingPlan: validPlan,
+    now,
+    isReplayMode: true,
+    isCachedSnapshot: false,
+  });
+
+  assert.equal(triggered.risk.riskValid, true, 'Positive fixture with R:R >= 2.0 must pass risk validation');
   assert.equal(triggered.status, 'EARLY_ENTRY');
   assert.equal(triggered.dashboardGroup, 'EARLY_ENTRIES');
   assert.equal(triggered.triggerLabel, 'MarketLens early entry');
   assert.equal(triggered.alertCandidates.length, 1);
   assert.equal(triggered.alertCandidates[0].alertType, 'MARKETLENS_EARLY_ENTRY');
+
+  const plan = lowRrPlan;
 
   // 2. Resistance tested when price reaches mainPivot
   const m30AtResistance = make30mFromDaily('TIMINGTEST', daily.slice(-30), {

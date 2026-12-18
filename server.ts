@@ -19,6 +19,7 @@ import {
   waitForActiveSyncToCheckpoint,
 } from './server/jobs/sync.ts';
 import { providerManager } from './server/providers/manager.ts';
+import { recoverInterruptedV7Runs } from './server/quant/v7/syncEngine.ts';
 import { createApiRouter } from './server/routes/api.ts';
 import {
   ensureVerifiedNifty500Universe,
@@ -30,15 +31,18 @@ async function startServer(): Promise<void> {
   syncStaticIndexMemberships(db);
   providerManager.hydrateTelemetryFromDb(db);
 
-  // Cleanly recover any interrupted RUNNING/PENDING jobs & expired locks from a prior restart
+  // Cleanly recover any interrupted RUNNING/PENDING jobs, V7 durable runs, & expired locks from a prior restart
   const recovery = recoverInterruptedJobs(db);
+  const v7Recovery = recoverInterruptedV7Runs(db);
   if (
     recovery.recoveredScanJobs > 0 ||
     recovery.recoveredImportJobs > 0 ||
-    recovery.expiredLocksRemoved > 0
+    recovery.expiredLocksRemoved > 0 ||
+    v7Recovery.recoveredRuns > 0 ||
+    v7Recovery.resetWorkItems > 0
   ) {
     console.log(
-      `MarketLens V5 startup recovery: ${recovery.recoveredScanJobs} scan/sync jobs, ${recovery.recoveredImportJobs} import jobs checkpointed, ${recovery.expiredLocksRemoved} stale locks evicted.`
+      `MarketLens startup recovery: ${recovery.recoveredScanJobs} legacy scan/sync jobs, ${recovery.recoveredImportJobs} import jobs, ${v7Recovery.recoveredRuns} V7 runs (${v7Recovery.resetWorkItems} work items reset to RETRY_DUE), ${recovery.expiredLocksRemoved} stale locks evicted.`
     );
   }
 

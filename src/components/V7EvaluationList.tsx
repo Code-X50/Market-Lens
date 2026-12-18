@@ -47,6 +47,11 @@ function statusMeta(status: V7Status): { label: string; className: string } {
         label: 'Resistance tested',
         className: 'bg-amber-500/10 text-amber-200 border-amber-500/30',
       };
+    case 'FAILED_BREAKOUT':
+      return {
+        label: 'Failed breakout',
+        className: 'bg-rose-500/15 text-rose-300 border-rose-500/40',
+      };
     case 'POSITION_EXIT_ALERT':
       return {
         label: 'Exit alert',
@@ -134,13 +139,31 @@ export const V7EvaluationList: React.FC<V7EvaluationListProps> = ({
                       {isOpen ? <ChevronDown className="w-4 h-4" /> : <ChevronRight className="w-4 h-4" />}
                     </td>
                     <td className="py-3 px-3">
-                      <div className="flex items-center gap-2">
+                      <div className="flex items-center gap-1.5 flex-wrap">
                         <span className="font-semibold text-slate-100">{item.symbol}</span>
                         {item.triggerLabel && (
-                          <span className="text-[10px] font-medium px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-300 border border-emerald-500/40">
+                          <span
+                            className={`text-[10px] font-medium px-1.5 py-0.5 rounded border ${
+                              item.triggerLabel.toLowerCase().includes('earlier')
+                                ? 'bg-amber-500/15 text-amber-300 border-amber-500/40'
+                                : 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40'
+                            }`}
+                          >
                             {item.triggerLabel}
                           </span>
                         )}
+                        {item.eligibility.watchOnlyMissingIntraday && (
+                          <span className="text-[10px] font-medium px-1.5 py-0.5 rounded bg-sky-500/10 text-sky-300 border border-sky-500/30">
+                            Watch-only
+                          </span>
+                        )}
+                        {item.processingOutcome &&
+                          item.processingOutcome !== 'ANALYZED' &&
+                          item.processingOutcome !== 'COMPLETED' && (
+                            <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-slate-800 text-slate-400 border border-slate-700">
+                              {item.processingOutcome}
+                            </span>
+                          )}
                         {item.position?.isSimulation && (
                           <span className="text-[10px] font-medium px-1.5 py-0.5 rounded bg-violet-500/20 text-violet-300 border border-violet-500/40">
                             Simulation
@@ -154,7 +177,11 @@ export const V7EvaluationList: React.FC<V7EvaluationListProps> = ({
                     <td className="py-3 px-3 text-right font-mono">
                       <div className="text-slate-100 font-medium">{formatInr(item.price.displayPrice)}</div>
                       <div className="text-[11px] text-slate-400">
-                        {item.price.displayPriceSource === '30M_CLOSE' ? '30M · ' : '1D · '}
+                        {item.price.displayPriceSource === '30M_CLOSE'
+                          ? '30M · '
+                          : item.price.displayPriceSource === '1D_CLOSE'
+                            ? '1D · '
+                            : '— · '}
                         {formatIstShort(item.price.displayPriceTimestamp)}
                       </div>
                     </td>
@@ -364,10 +391,16 @@ const ExpandedEvaluationDetails: React.FC<{
           </div>
           <div className="flex justify-between">
             <span className="text-slate-400 font-sans">Reward : Risk to Pivot</span>
-            <span className="text-emerald-300">
+            <span className={item.risk.riskValid ? 'text-emerald-300' : 'text-amber-300'}>
               {item.risk.rewardToRisk !== null ? `${item.risk.rewardToRisk.toFixed(2)}R` : '—'}
             </span>
           </div>
+          {item.risk.maxAllowedEntryPrice !== null && item.risk.maxAllowedEntryPrice !== undefined && (
+            <div className="flex justify-between">
+              <span className="text-slate-400 font-sans">Max Allowed Entry</span>
+              <span className="text-sky-300">{formatInr(item.risk.maxAllowedEntryPrice)}</span>
+            </div>
+          )}
           <div className="flex justify-between">
             <span className="text-slate-400 font-sans">Pivot Source</span>
             <span className="text-slate-200">{item.pivotResolution.pivotSource}</span>
