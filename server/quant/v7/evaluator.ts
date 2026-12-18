@@ -1270,10 +1270,13 @@ export function evaluateV7Symbol(input: EvaluateV7SymbolInput): V7SymbolEvaluati
   }
 
   // 9. Detect active/recent breakouts, failed breakouts, and retests BEFORE early-entry qualification
-  const recent2hBreakout = sr2hOut.events.find(
+  // Structural events are emitted chronologically. Their timestamps identify
+  // the start of a 2h bucket, and confirmation is only available at its close.
+  const newest2hEvents = [...sr2hOut.events].reverse();
+  const recent2hBreakout = newest2hEvents.find(
     (e) => e.eventType === 'BULLISH_BREAKOUT' && e.confirmationTimestamp <= nowIso
   );
-  const recent2hRetest = sr2hOut.events.find(
+  const recent2hRetest = newest2hEvents.find(
     (e) => e.eventType === 'BULLISH_RETEST' && e.confirmationTimestamp <= nowIso
   );
   const last1dDate = daily[daily.length - 1]?.sessionDate ?? ist.date;
@@ -1289,46 +1292,37 @@ export function evaluateV7Symbol(input: EvaluateV7SymbolInput): V7SymbolEvaluati
     .filter((z) => z.zoneType === 'RESISTANCE' && z.brokenOut && z.confirmationTimestamp <= nowIso)
     .sort((a, b) => b.confirmationTimestamp.localeCompare(a.confirmationTimestamp))[0];
 
-  const breakoutPivotEstimate =
-    vcpPivotRaw ??
-    oatPivotRaw ??
-    brokenResistanceZone?.priceLevel ??
-    (daily.length >= 2
-      ? Math.max(...daily.slice(Math.max(0, lastDIdx - 15), lastDIdx).map((c) => c.high))
-      : null);
-
+  // Each indicator has its own trigger. The next overhead resistance and a
+  // different study's pivot cannot establish when this breakout happened.
+  const breakoutSource = oatBreakoutEvent ? 'OAT' : vcpBreakoutNow ? 'VCP' : 'LUXALGO_2H';
+  const breakoutPivotEstimate = oatBreakoutEvent ? oatPivotRaw
+    : vcpBreakoutNow ? vcpPivotRaw : recent2hBreakout?.zoneUpper ?? null;
   const priorFreshBreakoutEvent = (input.existingEvents ?? [])
-    .filter((e) => e.eventType === 'FRESH_BREAKOUT' && e.symbol.toUpperCase() === symbol)
+    .filter(e => e.eventType === 'FRESH_BREAKOUT' && e.symbol.toUpperCase() === symbol && e.eventTime <= nowIso)
     .sort((a, b) => b.eventTime.localeCompare(a.eventTime))[0] ?? null;
 
-  const matchingPriorBreakoutEvent = priorFreshBreakoutEvent
-    ? (input.existingEvents ?? []).find(
-        (e) =>
-          e.eventType === 'FRESH_BREAKOUT' &&
-          e.symbol.toUpperCase() === symbol &&
-          e.sessionDate === last1dDate &&
-          (breakoutPivotEstimate === null ||
-            typeof e.details?.pivot !== 'number' ||
-            Math.abs(Number(e.details.pivot) - breakoutPivotEstimate) <= Math.max(tick * 2, breakoutPivotEstimate * 0.005))
-      ) ?? null
-    : null;
-
-  const intradayBarsOnBreakoutSession = intraday30m.filter((c) => c.sessionDate === last1dDate);
   let derivedBreakoutBar: MarketCandle | null = null;
-  if (isFreshBreakoutToday && intradayBarsOnBreakoutSession.length > 0) {
-    if (breakoutPivotEstimate !== null) {
-      derivedBreakoutBar =
-        intradayBarsOnBreakoutSession.find((c) => tickGt(c.close, breakoutPivotEstimate)) ??
-        intradayBarsOnBreakoutSession.find((c) => tickGt(c.high, breakoutPivotEstimate)) ??
-        intradayBarsOnBreakoutSession[intradayBarsOnBreakoutSession.length - 1];
+  if (isFreshBreakoutToday && breakoutPivotEstimate !== null) {
+    const bars = intraday30m.filter(c => c.sessionDate === last1dDate);
+    if (breakoutSource === 'LUXALGO_2H') {
+      const confirmation = candles2h.find(c => c.candleStart === recent2hBreakout?.confirmationTimestamp);
+      derivedBreakoutBar = bars.find(c => c.candleEnd === confirmation?.candleEnd &&
+        tickGt(c.close, breakoutPivotEstimate)) ?? null;
     } else {
-      derivedBreakoutBar = intradayBarsOnBreakoutSession[intradayBarsOnBreakoutSession.length - 1];
+      // A wick is not a closed-bar crossing. Missing earlier slots also make the
+      // first crossing uncertain, even if the final candle is above the pivot.
+      const expected = getSession30mSlotsForDate(last1dDate, includeShort);
+      for (const [i, bar] of bars.entries()) {
+        if (bar.candleStart !== expected[i]?.candleStart || bar.candleEnd !== expected[i]?.candleEnd) break;
+        if (tickGt(bar.close, breakoutPivotEstimate)) {
+          derivedBreakoutBar = bar;
+          break;
+        }
+      }
     }
   }
-
   const originalBreakoutTime: string | null = isFreshBreakoutToday
-    ? matchingPriorBreakoutEvent?.eventTime ??
-      (derivedBreakoutBar ? derivedBreakoutBar.candleEnd ?? derivedBreakoutBar.candleStart : null)
+    ? derivedBreakoutBar?.candleEnd ?? null
     : priorFreshBreakoutEvent?.eventTime ?? null;
 
   const originalBreakoutMs = originalBreakoutTime ? Date.parse(originalBreakoutTime) : NaN;
@@ -1344,10 +1338,7 @@ export function evaluateV7Symbol(input: EvaluateV7SymbolInput): V7SymbolEvaluati
     daily.length >= 2 &&
     daily[lastDIdx - 1].close >= brokenResistanceZone.priceLevel;
 
-  const breakoutTimeUnverified =
-    isFreshBreakoutToday &&
-    !Number.isFinite(originalBreakoutMs) &&
-    (!eligibility.triggerEligible || intradayBarsOnBreakoutSession.length === 0);
+  const breakoutTimeUnverified = isFreshBreakoutToday && !Number.isFinite(originalBreakoutMs);
 
   // 10. Manage Existing Setup Plan Chronologically (single deterministic decision BEFORE state change)
   let activePlan: V7SetupPlan | null = input.existingPlan ? { ...input.existingPlan } : null;
@@ -2010,7 +2001,7 @@ export function evaluateV7Symbol(input: EvaluateV7SymbolInput): V7SymbolEvaluati
         setupType = 'BREAKOUT';
         setupLabel = 'Breakout (intraday time unverified)';
         signalTimestamp = null;
-        nextActionText = 'Daily breakout detected; 30M session bars unavailable to verify exact breakout slot.';
+        nextActionText = 'Breakout timing is unverified because the available closes do not establish the crossing.';
         reasons.push(nextActionText);
       } else if (hasLaterCompleted30mAfterBreakout && originalBreakoutTime) {
         // Later completed 30M bar exists after the original breakout bar -> NOT a fresh breakout!
@@ -2053,9 +2044,9 @@ export function evaluateV7Symbol(input: EvaluateV7SymbolInput): V7SymbolEvaluati
         status = 'FRESH_BREAKOUT';
         setupType = 'BREAKOUT';
         setupLabel = 'Fresh breakout';
-        const verifiedTime = originalBreakoutTime ?? price.displayPriceTimestamp;
+        const verifiedTime = originalBreakoutTime;
         signalTimestamp = verifiedTime;
-        nextActionText = 'Breakout just confirmed on this bar; watch for low-volume retest of broken pivot.';
+        nextActionText = 'Breakout confirmed on the latest completed candle. Watch for a low-volume retest.';
         reasons.push(nextActionText);
         if (verifiedTime) {
           const pivotKeyTag = breakoutPivotEstimate !== null ? breakoutPivotEstimate.toFixed(2) : 'DAILY';
@@ -2071,7 +2062,7 @@ export function evaluateV7Symbol(input: EvaluateV7SymbolInput): V7SymbolEvaluati
             details: {
               pivot: breakoutPivotEstimate,
               breakoutSessionDate: last1dDate,
-              source: oatBreakoutEvent ? 'OAT' : vcpBreakoutNow ? 'VCP' : 'LUXALGO_2H',
+              source: breakoutSource,
             },
           });
         }

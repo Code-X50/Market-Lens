@@ -10,6 +10,17 @@ interface V7EvaluationListProps {
   showTrackButton?: boolean;
 }
 
+function currentSignalAge(item: V7SymbolEvaluation): string {
+  if (!item.signalTimestamp) return item.signalAgeLabel ?? '—';
+  const elapsed = Date.now() - Date.parse(item.signalTimestamp);
+  if (!Number.isFinite(elapsed) || elapsed < 0) return '—';
+  const minutes = Math.floor(elapsed / 60_000);
+  if (minutes < 1) return 'Just now';
+  if (minutes < 60) return `${minutes}m ago`;
+  if (minutes < 1440) return `${Math.floor(minutes / 60)}h ago`;
+  return `${Math.floor(minutes / 1440)}d ago`;
+}
+
 function statusMeta(status: V7Status): { label: string; className: string } {
   switch (status) {
     case 'EARLY_ENTRY':
@@ -227,7 +238,9 @@ export const V7EvaluationList: React.FC<V7EvaluationListProps> = ({
                       </div>
                     </td>
                     <td className="py-3 px-3 text-right text-xs text-slate-400">
-                      {item.signalAgeLabel ?? '—'}
+                      <span title={item.signalTimestamp ? formatIstShort(item.signalTimestamp) : undefined}>
+                        {currentSignalAge(item)}
+                      </span>
                     </td>
                     <td
                       className="py-3 px-3 text-right"

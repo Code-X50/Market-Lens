@@ -444,6 +444,20 @@ test('V7.2 Stage 2 Regression C: ANANDTEST breakout at 15:30 IST Dec 17 does NOT
     assert.equal(ev17.status, 'FRESH_BREAKOUT');
     const expectedBreakoutIso = new Date('2026-12-17T15:30:00+05:30').toISOString();
     assert.equal(ev17.signalTimestamp, expectedBreakoutIso);
+
+    // The daily study alone cannot time a crossing from a wick or an incomplete session.
+    const wickOnly = m30.map((bar, i) => i === m30.length - 1
+      ? { ...bar, open: 99.7, high: 109.2, low: 99.4, close: 99.8 } : bar);
+    const missingSlot = m30.filter((_, i) => i !== m30.length - 3);
+    for (const candles30m of [wickOnly, missingSlot]) {
+      const unverified = evaluateV7Symbol({
+        symbol: 'ANANDTEST', instrumentId: 'NSE:ANANDTEST',
+        candles1d: daily, candles30m, benchmarkDaily: bench, now: tDec17,
+      });
+      assert.equal(unverified.status, 'BREAKOUT_TIME_UNVERIFIED');
+      assert.equal(unverified.signalTimestamp, null);
+    }
+
     persistV7Evaluation(db, ev17, { scanId: 'anand_dec17', emitAlerts: false });
 
     // 2. Append flat completed 30M bars on 18 Dec 2026 through 14:15 IST

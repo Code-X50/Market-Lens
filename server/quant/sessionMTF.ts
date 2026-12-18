@@ -85,6 +85,10 @@ export function getNse2hSlotsForDate(
   }));
 }
 
+// Session dates recur across every stock and the benchmark. The ISO calendar
+// calculation depends only on the date, so it is safe to share across scans.
+const weekKeys = new Map<string, ReturnType<typeof getIsoTradingWeekKey>>();
+
 /**
  * Returns the canonical ISO trading-week Monday date (`YYYY-MM-DD`) in IST for a sessionDate.
  * Used as the strict alignment identity for weekly stock & benchmark candles (e.g. Mansfield RS).
@@ -94,6 +98,8 @@ export function getIsoTradingWeekKey(sessionDate: string): {
   weekEndDate: string;   // Friday YYYY-MM-DD
   isoWeekId: string;     // e.g. '2026-W51'
 } {
+  const cached = weekKeys.get(sessionDate);
+  if (cached) return cached;
   const d = new Date(`${sessionDate}T12:00:00Z`);
   const day = d.getUTCDay(); // 0=Sun..6=Sat
   const diffToMon = day === 0 ? -6 : 1 - day;
@@ -109,11 +115,14 @@ export function getIsoTradingWeekKey(sessionDate: string): {
   const weekNum = Math.floor((mon.getTime() - week1Mon.getTime()) / (7 * 86400_000)) + 1;
 
   const fmt = (dt: Date) => dt.toISOString().slice(0, 10);
-  return {
+  const key = Object.freeze({
     weekStartDate: fmt(mon),
     weekEndDate: fmt(fri),
     isoWeekId: `${isoYear}-W${String(weekNum).padStart(2, '0')}`,
-  };
+  });
+  if (weekKeys.size >= 4096) weekKeys.clear();
+  weekKeys.set(sessionDate, key);
+  return key;
 }
 
 /**

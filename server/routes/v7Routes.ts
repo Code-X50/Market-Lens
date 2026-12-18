@@ -44,6 +44,7 @@ import {
   isV7SyncRunning,
   requestCancelV7Run,
   startV7SyncAndScanAsync,
+  waitForV7Progress,
 } from '../quant/v7/syncEngine.ts';
 import type { V7Status, V7SymbolEvaluation } from '../quant/v7/types.ts';
 import { getMembershipAuditSummary } from '../universe/universes.ts';
@@ -876,13 +877,27 @@ export function mountV7Routes(router: Router): void {
     });
   });
 
-  router.get('/v7/sync-status', (req: Request, res: Response) => {
-    const db = getDb();
-    const universeId = req.query.universeId ? String(req.query.universeId).trim().toUpperCase() : undefined;
-    res.json({
-      syncRunning: isV7SyncRunning(),
-      progress: getActiveV7SyncProgress() ?? loadLatestV7SyncProgress(db, universeId),
-    });
+  router.get('/v7/sync-status', async (req: Request, res: Response, next) => {
+    const controller = new AbortController();
+    const abort = () => controller.abort();
+    res.once('close', abort);
+    try {
+      const universeId = req.query.universeId ? String(req.query.universeId).trim().toUpperCase() : undefined;
+      const runId = String(req.query.waitForRunId ?? '');
+      const after = Number(req.query.after);
+      if (runId && Number.isSafeInteger(after) && after >= 0) {
+        await waitForV7Progress(runId, after, controller.signal);
+      }
+      if (res.destroyed) return;
+      res.set('Cache-Control', 'no-store').json({
+        syncRunning: isV7SyncRunning(),
+        progress: getActiveV7SyncProgress() ?? loadLatestV7SyncProgress(getDb(), universeId),
+      });
+    } catch (err) {
+      next(err);
+    } finally {
+      res.off('close', abort);
+    }
   });
 
   router.get('/v7/runs', (req: Request, res: Response) => {
