@@ -1628,10 +1628,24 @@ export class ProviderManager {
     let best: T[] = [];
     let latest = '';
     let lastError: unknown;
+    let paused: ProviderError | undefined;
     for (const provider of providers) {
       if (!provider.isEnabled()) continue;
-      if ('getCooldownUntil' in provider && typeof provider.getCooldownUntil === 'function' &&
-          provider.getCooldownUntil()) continue;
+      if ('getCooldownUntil' in provider && typeof provider.getCooldownUntil === 'function') {
+        const until = provider.getCooldownUntil();
+        if (until) {
+          const seconds = Math.ceil((Date.parse(until) - Date.now()) / 1000);
+          if (seconds > 0) {
+            // A skipped request can't tell us that the symbol has no history.
+            if (seconds < (paused?.retryAfterSeconds ?? Infinity)) {
+              paused = new ProviderError(provider.id, 'RATE_LIMITED', `${provider.id} cooling down for ${seconds}s`, {
+                retryAfterSeconds: seconds,
+              });
+            }
+            continue;
+          }
+        }
+      }
 
       const start = Date.now();
       let bars: T[];
@@ -1659,6 +1673,7 @@ export class ProviderManager {
         latest = received;
       }
     }
+    if (!best.length && paused) throw paused;
     if (!best.length && lastError) throw lastError;
     return best;
   }

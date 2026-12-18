@@ -15,7 +15,7 @@ import {
 import { AuthGate } from './components/AuthGate';
 import { apiFetch, getAuthToken, setAuthToken } from './lib/api';
 import { Dashboard } from './pages/Dashboard';
-import { formatInr, formatIstShort, type V7DashboardResponse, type V7PersistedAlert } from './v7Types';
+import { formatInr, formatIstShort, type V7DashboardResponse, type V7PersistedAlert, type V7SyncProgress } from './v7Types';
 
 type Destination = 'dashboard' | 'scanner' | 'watchlist' | 'settings' | 'stock';
 
@@ -126,7 +126,8 @@ const Shell: React.FC<{ onLogout: () => void }> = ({ onLogout }) => {
       apiFetch<V7DashboardResponse>(
         `/api/v7/dashboard?universeId=${encodeURIComponent(selectedUniverse)}`
       ),
-    refetchInterval: (q) => (q.state.data?.syncRunning ? 2500 : 30_000),
+    refetchInterval: q => q.state.data?.syncRunning && q.state.data.syncProgress?.status !== 'RUNNING'
+      ? 3000 : 30_000,
   });
 
   const searchSuggestionsQuery = useQuery({
@@ -173,6 +174,45 @@ const Shell: React.FC<{ onLogout: () => void }> = ({ onLogout }) => {
 
   const dash = dashboardQuery.data;
   const syncRunning = Boolean(dash?.syncRunning);
+  // Wait on the small status response between updates. This lets request-based
+  // hosts keep processing a scan while the dashboard is observing it.
+  const syncRunId = syncRunning && dash?.syncProgress?.status === 'RUNNING' ? dash.syncProgress.runId : undefined;
+  const progressQuery = useQuery({
+    queryKey: ['v7-sync-status', selectedUniverse, syncRunId],
+    enabled: Boolean(syncRunId),
+    queryFn: ({ signal }) => {
+      const current = qc.getQueryData<V7DashboardResponse>(['v7-dashboard', selectedUniverse]);
+      const query = new URLSearchParams({
+        universeId: selectedUniverse,
+        waitForRunId: syncRunId ?? '',
+        after: String(current?.syncProgress?.processedSymbols ?? 0),
+      });
+      return apiFetch<{ syncRunning: boolean; progress: V7SyncProgress | null }>(
+        `/api/v7/sync-status?${query}`, { signal }
+      );
+    },
+    refetchInterval: q => q.state.error || (q.state.data && q.state.data.progress?.runId !== syncRunId) ? 3000 : 250,
+    refetchIntervalInBackground: true,
+  });
+  const lastDashboardRefresh = useRef(0);
+  useEffect(() => {
+    if (!syncRunId || !progressQuery.data) return;
+    const observed = progressQuery.data;
+    const current = qc.getQueryData<V7DashboardResponse>(['v7-dashboard', selectedUniverse]);
+    if (observed.syncRunning && observed.progress?.runId === syncRunId) {
+      if (observed.progress.processedSymbols === current?.syncProgress?.processedSymbols) return;
+      // Keep the small progress counter current without rebuilding every table for every symbol.
+      if (current?.syncRunning && current.syncProgress?.runId === syncRunId) {
+        qc.setQueryData(['v7-dashboard', selectedUniverse], { ...current, syncProgress: observed.progress });
+      }
+      if (Date.now() - lastDashboardRefresh.current < 2500) return;
+    }
+    lastDashboardRefresh.current = Date.now();
+    for (const key of ['v7-dashboard', 'v7-runs', 'v7-coverage']) {
+      void qc.invalidateQueries({ queryKey: [key, selectedUniverse] }, { cancelRefetch: false });
+    }
+  }, [progressQuery.data, syncRunId, selectedUniverse, qc]);
+
   const prevSyncRunningRef = useRef<boolean>(false);
   const prevRunIdRef = useRef<string | null>(null);
 

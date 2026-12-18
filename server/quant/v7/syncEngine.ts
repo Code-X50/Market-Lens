@@ -8,7 +8,7 @@
  *    universe) run with `scope_type = 'PRIORITY_EXTERNAL'` without mutating universe membership.
  *  - Durable `v7_scan_runs` + `v7_scan_work_items` lifecycle:
  *      * Inserts all `PENDING` work rows before workers start
- *      * Claims bounded batches atomically (`BEGIN IMMEDIATE`) with worker lease + expiry
+ *      * Claims work atomically as workers become free, with lease + expiry
  *      * Tracks out-of-order completion individually by `(run_id, instrument_id)`
  *      * Resumes crash/interrupted runs cleanly via `resumeV7ScanRun` / `RETRY_MISSING`
  *      * Reuses active equivalent runs (`reusedActiveJob: true`) via DB-backed coordination
@@ -21,6 +21,8 @@ import crypto from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
 import { getIstNowAt, getLatestCompleted30mCandle, getLatestExpectedCompletedSession, getLatestFinalDailySession, isDailyCandleFinalAt } from '../../jobs/calendar.ts';
 import { providerManager } from '../../providers/manager.ts';
+import { ProviderError } from '../../providers/types.ts';
+import { fetchNseBhavcopy } from '../../providers/nseBhavcopy.ts';
 import type { AdjustmentMode, BenchmarkCandle, DailyCandle, MarketCandle } from '../../types.ts';
 import {
   freezeUniverseMembershipSnapshot,
@@ -66,6 +68,31 @@ export function isV7SyncRunning(): boolean {
   return activeSyncPromise !== null;
 }
 
+// Only requests that have already seen the current progress wait for a change.
+const progressListeners = new Set<() => void>();
+
+function notifySyncProgress(): void {
+  for (const notify of progressListeners) notify();
+}
+
+export function waitForV7Progress(runId: string, after: number, signal: AbortSignal): Promise<void> {
+  const changed = () => !activeSyncPromise || currentLiveProgress?.runId !== runId ||
+    currentLiveProgress.processedSymbols !== after;
+  if (signal.aborted || changed()) return Promise.resolve();
+  return new Promise(resolve => {
+    const finish = () => {
+      clearTimeout(timer);
+      signal.removeEventListener('abort', finish);
+      progressListeners.delete(onChange);
+      resolve();
+    };
+    const onChange = () => { if (changed()) finish(); };
+    const timer = setTimeout(finish, 12_000);
+    signal.addEventListener('abort', finish, { once: true });
+    progressListeners.add(onChange);
+  });
+}
+
 export function requestCancelV7Run(db: DatabaseSync, runId?: string): boolean {
   const targetId = runId ?? currentLiveProgress?.jobId ?? null;
   if (!targetId) return false;
@@ -85,47 +112,26 @@ function getDateDaysAgo(days: number, fromDate = new Date()): string {
   return new Date(fromDate.getTime() - days * 86400_000).toISOString().slice(0, 10);
 }
 
-function classifyProviderError(msg: string): {
+function classifyProviderError(error: unknown): {
   category: 'RATE_LIMITED' | 'PROVIDER_FAILURE';
   retryable: boolean;
-  isRateLimit: boolean;
   retryAfterMs: number | null;
 } {
-  const isRateLimit = /429|rate limit|too many requests|quota/i.test(msg);
+  const msg = error instanceof Error ? error.message : String(error);
+  const providerError = error instanceof ProviderError ? error : null;
+  const isRateLimit = providerError?.code === 'RATE_LIMITED' || providerError?.code === 'HTTP_429' ||
+    /429|rate limit|too many requests|quota/i.test(msg);
   const retryMatch = msg.match(/retry[- ]after[:=\s]+(\d+)/i);
-  const retryAfterMs = retryMatch ? Math.min(300_000, Number(retryMatch[1]) * 1000) : null;
+  const seconds = providerError?.retryAfterSeconds ?? Number(retryMatch?.[1]);
+  const retryAfterMs = Number.isFinite(seconds) && seconds > 0 ? Math.min(86_400, seconds) * 1000 : null;
   const retryable =
-    isRateLimit || /timeout|ECONNRESET|ETIMEDOUT|502|503|504|network|abort/i.test(msg);
+    isRateLimit || (providerError && ['NETWORK_ERROR', 'NETWORK_TIMEOUT', 'TIMEOUT'].includes(providerError.code)) ||
+    /timeout|timed out|ECONNRESET|ETIMEDOUT|502|503|504|network|abort/i.test(msg);
   return {
     category: isRateLimit ? 'RATE_LIMITED' : 'PROVIDER_FAILURE',
     retryable,
-    isRateLimit,
     retryAfterMs,
   };
-}
-
-async function withBackoffRetry<T>(
-  fn: () => Promise<T>,
-  maxRetries = V7_CONFIG.sync.maxRetries,
-  baseDelayMs = V7_CONFIG.sync.baseBackoffMs
-): Promise<T> {
-  let lastErr: unknown;
-  for (let attempt = 0; attempt <= maxRetries; attempt++) {
-    try {
-      return await fn();
-    } catch (err) {
-      lastErr = err;
-      const msg = err instanceof Error ? err.message : String(err);
-      const cls = classifyProviderError(msg);
-      if (!cls.retryable || cls.isRateLimit || attempt === maxRetries) {
-        throw err;
-      }
-      const jitter = Math.floor(Math.random() * 250);
-      const waitMs = cls.retryAfterMs ?? Math.min(30_000, baseDelayMs * Math.pow(2, attempt) + jitter);
-      await new Promise((r) => setTimeout(r, waitMs));
-    }
-  }
-  throw lastErr;
 }
 
 function loadBenchmarkDaily(db: DatabaseSync, symbol: string, now: Date): BenchmarkCandle[] {
@@ -513,14 +519,12 @@ export async function syncBenchmarksForV7(
       }
       const fromDate = needsFull ? from3y : getDateDaysAgo(V7_CONFIG.sync.incrementalDailyDays, now);
 
-      const candles = await withBackoffRetry(() =>
-        providerManager.fetchV7BenchmarkDaily(db, {
-          benchmarkSymbol: benchSym,
-          now,
-          from: fromDate,
-          to: todayStr,
-        })
-      );
+      const candles = await providerManager.fetchV7BenchmarkDaily(db, {
+        benchmarkSymbol: benchSym,
+        now,
+        from: fromDate,
+        to: todayStr,
+      });
       if (candles.length > 0) {
         db.exec('BEGIN IMMEDIATE');
         try {
@@ -812,15 +816,14 @@ export function claimNextSqliteWorkBatch(
            AND (
              state IN ('PENDING', 'AWAITING_DATA')
              OR (state = 'RETRY_SCHEDULED' AND (next_retry_at IS NULL OR next_retry_at <= ?))
-             OR (state = 'IN_PROGRESS' AND (lease_expires_at IS NULL OR lease_expires_at <= ?))
+             OR (state = 'IN_PROGRESS' AND (lease_expires_at IS NULL OR lease_expires_at <= ?)
+                 AND (worker_id IS NULL OR worker_id <> ?))
            )
-         ORDER BY
-           CASE scope_type WHEN 'PRIORITY_EXTERNAL' THEN 0 ELSE 1 END ASC,
-           attempt_count ASC,
-           symbol ASC
+         -- Rows were inserted in position, setup, watchlist and universe order.
+         ORDER BY attempt_count, rowid
          LIMIT ?`
       )
-      .all(options.runId, nowIso, nowIso, batchSize) as Array<{
+      .all(options.runId, nowIso, nowIso, options.workerId, batchSize) as Array<{
       run_id: string;
       instrument_id: string;
       symbol: string;
@@ -1437,6 +1440,19 @@ export async function runV7SyncAndScan(
           last_error = excluded.last_error
       `);
 
+      const isFullUniverseMode =
+        mode === 'SYNC_AND_SCAN' || mode === 'SCHEDULED_30M' || mode === 'EOD_UPDATE';
+      // One shared report per scan, only for a single finalized RAW session.
+      // History, adjustments, forced refreshes and gaps still use the normal providers.
+      const reportEligible = isFullUniverseMode && adjustmentMode === 'RAW' &&
+        !options?.forceRefreshDaily && dailyTarget === expectedDailyDate;
+      const previousSession = reportEligible
+        ? getLatestExpectedCompletedSession(new Date(dailyTarget + 'T00:00:00+05:30')) : null;
+      let report: ReturnType<typeof fetchNseBhavcopy> | undefined;
+      const previousPrice = db.prepare(
+        `SELECT close FROM daily_candles WHERE instrument_id = ? AND adjustment_mode = 'RAW'
+         AND session_date = ? AND is_final = 1`
+      );
       const checkDailyCov = db.prepare(
         `SELECT COUNT(*) as c, MAX(session_date) as latest FROM daily_candles WHERE instrument_id = ? AND adjustment_mode = ? AND is_final = 1 AND session_date <= ?`
       );
@@ -1448,8 +1464,8 @@ export async function runV7SyncAndScan(
         `SELECT COUNT(*) as c, MAX(candle_start) as latest FROM market_candles WHERE instrument_id = ? AND timeframe = '30m' AND adjustment_mode = ? AND is_final = 1 AND candle_start <= ?`
       );
       let alertsEmitted = 0;
-      let itemsProcessedThisCall = 0;
-      let stoppedEarlyForLimit = false;
+      const dailyFailures = new Set<string>();
+      const intradayFailures = new Set<string>();
       const stopLimit = options?.stopAfterItems ?? Infinity;
 
       const processOneWorkItem = async (work: {
@@ -1467,6 +1483,7 @@ export async function runV7SyncAndScan(
         let m30SuccessAt: string | null = null;
         let m30Error: string | null = null;
         let retryableFailure = false;
+        let retryDelay = 0;
         let providerUsed: string | null = null;
         let failureCategory: string | null = null;
 
@@ -1493,16 +1510,25 @@ export async function runV7SyncAndScan(
             const fromDate = needsFull1d
               ? from3y
               : getDateDaysAgo(V7_CONFIG.sync.incrementalDailyDays, evalNow);
-            const fetched1d = await withBackoffRetry(() =>
-              providerManager.fetchV7DailyCandles(db, {
-                symbol: sym,
-                exchange: 'NSE',
-                from: fromDate,
-                to: todayStr,
-                now: evalNow,
-                adjustmentMode,
-              })
-            );
+            let reportBar: DailyCandle | undefined;
+            let previousClose: number | undefined;
+            if (previousSession && !needsFull1d && cov1d.latest === previousSession) {
+              report ??= fetchNseBhavcopy(dailyTarget).catch(() => new Map());
+              const row = (await report).get(sym);
+              const cached = previousPrice.get(instrumentId, previousSession) as { close: number } | undefined;
+              if (row && cached && Math.abs(cached.close - row.previousClose) <= 0.010001) {
+                reportBar = row.bar;
+                previousClose = cached.close;
+              }
+            }
+            const fetched1d = reportBar ? [reportBar] : await providerManager.fetchV7DailyCandles(db, {
+              symbol: sym,
+              exchange: 'NSE',
+              from: fromDate,
+              to: todayStr,
+              now: evalNow,
+              adjustmentMode,
+            });
             if (fetched1d.length > 0) {
               const last = fetched1d[fetched1d.length - 1];
               providerUsed = last.source ?? 'YAHOO';
@@ -1538,7 +1564,7 @@ export async function runV7SyncAndScan(
                 ).run(
                   last.sessionDate,
                   last.close,
-                  prev?.close ?? null,
+                  prev?.close ?? previousClose ?? null,
                   instrumentId,
                   adjustmentMode,
                   providerUsed,
@@ -1560,22 +1586,22 @@ export async function runV7SyncAndScan(
                 db.exec('ROLLBACK');
                 throw e;
               }
-              if (dailyError) progress.dailyFailed++;
-              else {
+              if (!dailyError) {
                 progress.dailySynced++;
                 dailySuccessAt = new Date().toISOString();
               }
             } else {
-              progress.dailyFailed++;
               dailyError = 'No daily OHLCV bars returned by provider.';
               upsertWatermark.run(instrumentId, '1d', attemptIso, null, null, 'YAHOO', 'EMPTY', dailyError);
             }
           } catch (err) {
-            progress.dailyFailed++;
             dailyError = err instanceof Error ? err.message : String(err);
-            const cls = classifyProviderError(dailyError);
+            const cls = classifyProviderError(err);
             failureCategory = cls.category;
-            if (cls.retryable) retryableFailure = true;
+            if (cls.retryable) {
+              retryableFailure = true;
+              retryDelay = Math.max(retryDelay, cls.retryAfterMs ?? 0);
+            }
             upsertWatermark.run(instrumentId, '1d', attemptIso, null, null, 'YAHOO', 'FAILED', dailyError);
           }
         }
@@ -1602,16 +1628,14 @@ export async function runV7SyncAndScan(
 
           const cached = !needsFull30m && cov30m.latest === expectedSlot.candleStart &&
             mode !== 'RETRY_MISSING' && mode !== 'SINGLE_SYMBOL';
-          const fetched30m = cached ? [] : await withBackoffRetry(() =>
-            providerManager.fetchV7Intraday30mCandles(db, {
-              symbol: sym,
-              exchange: 'NSE',
-              fromMs,
-              toMs,
-              includeShortenedClosingCandle: includeShort,
-              adjustmentMode,
-            })
-          );
+          const fetched30m = cached ? [] : await providerManager.fetchV7Intraday30mCandles(db, {
+            symbol: sym,
+            exchange: 'NSE',
+            fromMs,
+            toMs,
+            includeShortenedClosingCandle: includeShort,
+            adjustmentMode,
+          });
           if (cached) {
             m30SuccessAt = attemptIso;
           } else if (fetched30m.length > 0) {
@@ -1677,22 +1701,22 @@ export async function runV7SyncAndScan(
               progress.intraday30mSynced++;
               m30SuccessAt = new Date().toISOString();
             } else {
-              progress.intraday30mFailed++;
               failureCategory = 'DELAYED';
               m30Error = `Provider has not published the expected 30M slot ${expectedSlot.candleStart}.`;
               upsertWatermark.run(instrumentId, '30m', attemptIso, null, null, providerUsed, 'DELAYED', m30Error);
             }
           } else {
-            progress.intraday30mFailed++;
             m30Error = 'No 30M OHLCV bars returned by provider.';
             upsertWatermark.run(instrumentId, '30m', attemptIso, null, null, 'YAHOO', 'EMPTY', m30Error);
           }
         } catch (err) {
-          progress.intraday30mFailed++;
           m30Error = err instanceof Error ? err.message : String(err);
-          const cls = classifyProviderError(m30Error);
+          const cls = classifyProviderError(err);
           failureCategory = failureCategory ?? cls.category;
-          if (cls.retryable) retryableFailure = true;
+          if (cls.retryable) {
+            retryableFailure = true;
+            retryDelay = Math.max(retryDelay, cls.retryAfterMs ?? 0);
+          }
           upsertWatermark.run(instrumentId, '30m', attemptIso, null, null, 'YAHOO', 'FAILED', m30Error);
         }
 
@@ -1743,7 +1767,7 @@ export async function runV7SyncAndScan(
         let nextRetryAt: string | null = null;
         if (retryableFailure && work.attempt_count < maxItemAttempts) {
           nextState = 'RETRY_SCHEDULED';
-          const delayMs = RETRY_BASE_DELAY_MS * Math.pow(2, work.attempt_count - 1);
+          const delayMs = Math.max(retryDelay, RETRY_BASE_DELAY_MS * Math.pow(2, work.attempt_count - 1));
           nextRetryAt = new Date(Date.now() + delayMs).toISOString();
         } else if (retryableFailure && work.attempt_count >= maxItemAttempts && !ev.eligibility.watchEligible) {
           nextState = 'TERMINAL_ERROR';
@@ -1775,6 +1799,13 @@ export async function runV7SyncAndScan(
             updatedAt: doneIso,
           });
           if (fenced) {
+            // A later successful retry clears the earlier failure for this instrument.
+            if (dailyError) dailyFailures.add(instrumentId);
+            else dailyFailures.delete(instrumentId);
+            if (m30Error) intradayFailures.add(instrumentId);
+            else intradayFailures.delete(instrumentId);
+            progress.dailyFailed = dailyFailures.size;
+            progress.intraday30mFailed = intradayFailures.size;
             logPriceDiscrepancyIfNeeded(db, {
               instrumentId, symbol: sym, exchange: ev.exchange, adjustmentMode, snapshot: ev.price,
             });
@@ -1793,45 +1824,16 @@ export async function runV7SyncAndScan(
         }
       };
 
-      // Claim batches until queue exhausted, cancelled, or stopAfterItems reached
-      while (true) {
-        if (cancelRequestedRunId === runId) {
-          break;
-        }
-        const remainingAllowance = Number.isFinite(stopLimit)
-          ? Math.max(0, stopLimit - itemsProcessedThisCall)
-          : batchSize;
-        if (remainingAllowance <= 0) {
-          stoppedEarlyForLimit = true;
-          break;
-        }
-
-        const claimed = claimNextSqliteWorkBatch(db, {
-          runId,
-          workerId: workerPrefix,
-          batchSize: Math.min(batchSize, concurrency, remainingAllowance),
-        });
-        if (claimed.length === 0) {
-          break;
-        }
-
-        let batchCursor = 0;
-        const batchWorker = async () => {
-          while (batchCursor < claimed.length) {
-            if (cancelRequestedRunId === runId) break;
-            const myIdx = batchCursor++;
-            const work = claimed[myIdx];
-            await processOneWorkItem(work);
-            itemsProcessedThisCall++;
-          }
-        };
-
-        const workers = await Promise.allSettled(
-          Array.from({ length: Math.min(concurrency, claimed.length) }, () => batchWorker())
-        );
-        const failure = workers.find(worker => worker.status === 'rejected');
-        if (failure) throw failure.reason;
-
+      // Claim just in time. A slow provider must not stall the other workers,
+      // and every claimed item must be owned by a worker that is ready to start.
+      let claimedCount = 0;
+      let stopClaiming = false;
+      let lastCheckpoint = 0;
+      let lastYield = performance.now();
+      const checkpoint = () => {
+        const now = Date.now();
+        if (now - lastCheckpoint < 500) return;
+        lastCheckpoint = now;
         const counts = computeDurableRunCounts(db, runId);
         progress.processedSymbols = counts.analyzed + counts.blocked + counts.terminalError;
         progress.pendingCount = counts.pending;
@@ -1845,14 +1847,38 @@ export async function runV7SyncAndScan(
         progress.updatedAt = new Date().toISOString();
         progress.message = `Processed ${progress.processedSymbols}/${progress.totalSymbols} (${universeId}) — Watch: ${counts.watchEligible}, Trigger: ${counts.triggerEligible}, Pending: ${counts.pending + counts.retryScheduled}`;
         syncRunTableRow(db, runId, progress, counts, false, null);
-      }
+        notifySyncProgress();
+      };
+      const worker = async () => {
+        try {
+          while (!stopClaiming && cancelRequestedRunId !== runId && claimedCount < stopLimit) {
+            // Cached scans otherwise monopolize the event loop for the whole universe.
+            if (performance.now() - lastYield >= 50) {
+              await new Promise<void>(resolve => setImmediate(resolve));
+              lastYield = performance.now();
+              continue;
+            }
+            const [work] = claimNextSqliteWorkBatch(db, {
+              runId, workerId: workerPrefix, batchSize: 1,
+            });
+            if (!work) return;
+            claimedCount++;
+            await processOneWorkItem(work);
+            checkpoint();
+          }
+        } catch (error) {
+          stopClaiming = true;
+          throw error;
+        }
+      };
+      const workers = await Promise.allSettled(Array.from({ length: Math.min(batchSize, concurrency) }, worker));
+      const failure = workers.find(worker => worker.status === 'rejected');
+      if (failure) throw failure.reason;
 
       const finalCounts = computeDurableRunCounts(db, runId);
       const incompleteCount = finalCounts.pending + finalCounts.running + finalCounts.retryScheduled;
       const isCancelled = cancelRequestedRunId === runId;
-      const completedAllWork = !isCancelled && !stoppedEarlyForLimit && incompleteCount === 0;
-      const isFullUniverseMode =
-        mode === 'SYNC_AND_SCAN' || mode === 'SCHEDULED_30M' || mode === 'EOD_UPDATE';
+      const completedAllWork = !isCancelled && incompleteCount === 0 && !finalCounts.remainingPendingIds.length;
       // SINGLE_SYMBOL and RETRY_MISSING runs never masquerade as full-universe complete snapshots!
       const isCompleteSnapshot = isFullUniverseMode && completedAllWork && finalCounts.totalUniverse > 0;
 
@@ -1968,6 +1994,7 @@ export async function runV7SyncAndScan(
   activeSyncPromise = run().finally(() => {
     activeSyncPromise = null;
     activeSyncKey = null;
+    notifySyncProgress();
   });
   return activeSyncPromise;
 }

@@ -130,11 +130,11 @@ export const Settings: React.FC<SettingsProps> = ({ selectedUniverse }) => {
     setRetrying(true);
     setStatusMsg(null);
     try {
-      await apiFetch('/api/v7/retry-missing', {
+      const result = await apiFetch<{ started: boolean }>('/api/v7/retry-missing', {
         method: 'POST',
         body: JSON.stringify({ universeId: selectedUniverse }),
       });
-      setStatusMsg('Full-universe retry missing data started cleanly in background.');
+      setStatusMsg(result.started ? 'Retrying missing data.' : 'A scan is already running.');
       await qc.invalidateQueries({ queryKey: ['v7-coverage'] });
       await qc.invalidateQueries({ queryKey: ['v7-runs'] });
       await qc.invalidateQueries({ queryKey: ['v7-dashboard'] });
@@ -248,7 +248,7 @@ export const Settings: React.FC<SettingsProps> = ({ selectedUniverse }) => {
       <div>
         <h1 className="text-lg font-semibold text-slate-100">Settings, Storage &amp; Diagnostics</h1>
         <p className="text-xs text-slate-400">
-          Inspect storage health, official membership audit, durable scan runs, provider verification, and V7.1 setup parameters.
+          Inspect storage health, official membership audit, durable scan runs, provider verification, and V7.2 setup parameters.
         </p>
       </div>
 
@@ -563,7 +563,7 @@ export const Settings: React.FC<SettingsProps> = ({ selectedUniverse }) => {
           </div>
           <button
             type="button"
-            disabled={retrying}
+            disabled={retrying || runsQuery.data?.syncRunning}
             onClick={handleRetryMissing}
             className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md bg-sky-600 hover:bg-sky-500 disabled:opacity-50 text-white"
           >

@@ -1,6 +1,16 @@
 # MarketLens V7.2 follow-up audit
 
-Reviewed GitHub main at `03166e5`. This section supersedes earlier verification claims below. All market-data and storage checks used isolated database copies. The live entry delivery switch remained off.
+## Sync follow-up on `773b76d`
+
+- The TypeScript check, production build and 91 tests passed on Node 24.22.3. New checks cover worker scheduling, timeout and cooldown handling, incomplete coverage, daily report validation and unverified breakout timing.
+- In a controlled 40-stock run with four workers, one in four intraday requests took 400 ms and the others took 15 ms. Elapsed time dropped from 4.35 s to 1.61 s. On the same 497-stock cached data, elapsed time changed from 16.99 s to 14.72 s with zero downloads. The longest observed interval between timer callbacks fell from 16.99 s to 0.39 s. These are single local comparisons. Hosted performance remains unverified.
+- The 18 December 2026 scan still analyzed 488 stocks and blocked nine. EMCURE and ALKEM showed post-breakouts using the triggering study's level and the original crossing candle. Missing earlier slots and wick-only crosses cannot establish a fresh breakout.
+- The [NSE report](https://nsearchives.nseindia.com/products/content/sec_bhavdata_full_18122026.csv) supplied EQ rows for 496 of 497 symbols. Their open, high, low and close matched the stored Yahoo sample within ₹0.01. Only 51 volumes matched exactly. This source is restricted to single-session RAW daily updates with a matching prior close.
+- Desktop and mobile Chromium checks passed on an isolated copy. During a desktop sync, the UI received progress updates, disabled duplicate retries and enabled them again after completion. Live entry delivery stayed off.
+
+## Previous checks
+
+Reviewed GitHub main at `03166e5`. All market-data and storage checks used isolated database copies. The live entry delivery switch remained off.
 
 | Area | Evidence |
 | --- | --- |

@@ -536,7 +536,7 @@ export async function runSchedulerTick(options?: {
   recordSchedulerHeartbeat(db, {
     nowIso: lastHeartbeatAt,
     nextDueAt: nextDueTick,
-    lastStatus: isAutoScanEnabled(db) ? 'IDLE_HEARTBEAT' : 'DISABLED',
+    lastStatus: cycleBusy || isV7SyncRunning() ? 'RUNNING' : isAutoScanEnabled(db) ? 'IDLE_HEARTBEAT' : 'DISABLED',
     lastError: null,
   });
   if (!isAutoScanEnabled(db)) {

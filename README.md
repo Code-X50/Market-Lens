@@ -24,6 +24,14 @@ For development, run `npm run dev`. The default port is 3000. Check `GET /api/he
 - A normal NSE session runs from 09:15 to 15:30 IST. The last candle is 15 minutes long. Scheduled scans wait 120 seconds after close by default. Daily provider finality is 15:45 IST on regular days, with end-of-day data expected by 18:30.
 - Yahoo is the primary research feed. The scanner can fall back to configured DataCedar and IndianAPI intraday adapters. The daily fallback order depends on adjustment mode and provider availability. The benchmark is Nifty 500 with Nifty 50 as a backup. Check Settings for usable candles and provider errors.
 
+### Sync time and data sources
+
+The default Yahoo adapter spaces requests at 60 per minute across workers. At that rate, 497 symbols with no cached history take roughly 17 minutes for one daily and one intraday request per stock, before retries or host pauses. One new intraday slot takes about eight minutes at the same rate. A repeat scan of an already cached slot can skip both downloads. Keep the database on persistent storage to preserve this benefit.
+
+In `RAW` mode, a full scan missing just the latest expected daily session can share one [NSE daily equity report](https://www.nseindia.com/all-reports) across stocks. The report requires no API key. Only EQ rows with a matching session, valid OHLCV and a previous close within one paise of the cached close qualify. Missing or mismatched rows use the existing providers. The report never supplies intraday bars or adjusted history. Keep the default adjustment mode for existing adjusted data.
+
+The dashboard requests progress while a run is active. A browser session cannot guarantee background processing after the tab closes. For unusually long runs, check hosting logs for pauses, restarts and provider timeouts. Settings separates pending and retrying stocks from evaluated stocks with insufficient data.
+
 ## Scheduling
 
 Set `AUTO_SCAN_UNIVERSE=NIFTY_500` independently of the universe selected in the browser. Use `SCHEDULER_MODE=internal` on a continuously running host. For external scheduling use `SCHEDULER_MODE=external` and send `POST /api/jobs/30m-scan` with an `Authorization: Bearer <CRON_SECRET>` header after each publication delay. Allow enough request time for the scan to finish. Set `AUTO_SCAN_ENABLED=false` to disable routine automation.

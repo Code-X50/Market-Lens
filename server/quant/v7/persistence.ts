@@ -1542,6 +1542,7 @@ export function getV7CoverageSummary(
   let retryDueCount = 0;
   let analyzedCount = 0;
   let terminalBlockedCount = 0;
+  let insufficient = 0;
 
   if (scoped) {
     totalSymbols = scoped.membershipCount;
@@ -1559,8 +1560,10 @@ export function getV7CoverageSummary(
         terminalBlockedCount++;
       }
 
-      if (r.evaluation) {
+      // No verdict yet for pending, running, or retrying instruments.
+      if (r.evaluation && !['PENDING', 'AWAITING_DATA', 'IN_PROGRESS', 'RETRY_SCHEDULED'].includes(r.processingOutcome)) {
         if (r.evaluation.eligibility.watchEligible) watchEligible++;
+        else insufficient++;
         if (r.evaluation.eligibility.triggerEligible) triggerEligible++;
         if (r.evaluation.eligibility.watchOnlyMissingIntraday) watchOnlyCount++;
       }
@@ -1654,7 +1657,7 @@ export function getV7CoverageSummary(
     watchEligible,
     triggerEligible,
     watchOnlyCount,
-    insufficient: Math.max(0, totalSymbols - watchEligible),
+    insufficient: scoped ? insufficient : Math.max(0, totalSymbols - watchEligible),
     delayed: symbolDelayed.size,
     stale: symbolStale.size,
     newlyListed: symbolNew.size,

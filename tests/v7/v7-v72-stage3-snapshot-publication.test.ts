@@ -5,8 +5,9 @@ import path from 'node:path';
 import test from 'node:test';
 import express from 'express';
 import { getDb, resetDbForTests } from '../../server/database/db.ts';
+import { parseNseBhavcopy } from '../../server/providers/nseBhavcopy.ts';
 import { providerManager } from '../../server/providers/manager.ts';
-import { runV7SyncAndScan } from '../../server/quant/v7/syncEngine.ts';
+import { getActiveV7SyncProgress, runV7SyncAndScan, waitForV7Progress } from '../../server/quant/v7/syncEngine.ts';
 import { mountV7Routes } from '../../server/routes/v7Routes.ts';
 import type { DailyCandle, MarketCandle } from '../../server/types.ts';
 
@@ -421,5 +422,139 @@ test('V7.2 Stage 3: Full 500-symbol snapshot preserved across RETRY_MISSING (470
       providerManager.yahoo.fetchHistoricalDaily = origFetchDaily;
       providerManager.yahoo.fetchHistorical30m = origFetch30m;
     }
+  });
+});
+
+function seedThreeStocks(db: ReturnType<typeof getDb>) {
+  seedUniverseQ500AndNifty50(db);
+  db.exec("DELETE FROM universe_memberships WHERE universe_id = 'NIFTY_500' AND instrument_id > 'NSE:Q003'");
+}
+
+const scanOptions = {
+  mode: 'SYNC_AND_SCAN', universeId: 'NIFTY_500', skipBenchmarks: true,
+  now: new Date('2026-12-17T19:00:00+05:30'), concurrency: 2, maxItemAttempts: 1,
+} as const;
+
+test('A slow symbol leaves the second worker free to process the queue and notify progress', async t => {
+  await withTempServerAndDb(async ({ db, getJson }) => {
+    seedThreeStocks(db);
+    let release!: () => void;
+    let started!: () => void;
+    let timeout: ReturnType<typeof setTimeout>;
+    const barrier = new Promise<void>(resolve => { release = resolve; });
+    const third = new Promise<void>((resolve, reject) => {
+      started = resolve;
+      timeout = setTimeout(() => reject(new Error('Second worker stalled')), 3000);
+    });
+    let calls = 0;
+    t.mock.method(providerManager, 'fetchV7DailyCandles', async () => {
+      calls++;
+      if (calls === 1) await barrier;
+      if (calls === 3) started();
+      return [];
+    });
+    t.mock.method(providerManager, 'fetchV7Intraday30mCandles', async () => []);
+    const scan = runV7SyncAndScan(db, scanOptions);
+    try {
+      await third;
+      const { runId, processedSymbols } = getActiveV7SyncProgress()!;
+      assert.ok(runId);
+      const controller = new AbortController();
+      const wait = waitForV7Progress(runId, processedSymbols, controller.signal);
+      controller.abort();
+      await wait;
+      const coverage = await getJson('/api/v7/coverage?universeId=NIFTY_500&runId=' + runId);
+      assert.equal(coverage.body.totalSymbols, 3);
+      assert.equal(coverage.body.runningCount, 1);
+      assert.equal(coverage.body.insufficient, 2);
+      const end = waitForV7Progress(runId, processedSymbols, new AbortController().signal);
+      release();
+      await end;
+      assert.equal((await scan).progress.processedSymbols, 3);
+    } finally {
+      clearTimeout(timeout!);
+      release();
+      await scan;
+    }
+  });
+});
+
+test('Provider timeouts respect the item attempt limit and pending symbols are not insufficient', async t => {
+  await withTempServerAndDb(async ({ db, getJson }) => {
+    seedThreeStocks(db);
+    const daily = t.mock.method(providerManager, 'fetchV7DailyCandles', async () => {
+      throw new Error('network timeout');
+    });
+    t.mock.method(providerManager, 'fetchV7Intraday30mCandles', async () => []);
+    const run = await runV7SyncAndScan(db, { ...scanOptions, stopAfterItems: 1 });
+    assert.equal(daily.mock.callCount(), 1);
+    assert.equal(run.progress.terminalErrorCount, 1);
+    assert.equal(run.progress.runningCount, 0);
+    const coverage = await getJson('/api/v7/coverage?universeId=NIFTY_500&runId=' + run.runId);
+    assert.equal(coverage.body.pendingCount, 2);
+    assert.equal(coverage.body.insufficient, 1);
+  });
+});
+
+const reportHeader = 'SYMBOL, SERIES, DATE1, PREV_CLOSE, OPEN_PRICE, HIGH_PRICE, LOW_PRICE, CLOSE_PRICE, TTL_TRD_QNTY';
+const reportRow = 'Q001, EQ, 18-Dec-2026, 100, 101, 104, 99, 103, 200000';
+
+test('NSE daily report rejects ambiguous, non-equity, stale and invalid candles', () => {
+  const parse = (...rows: string[]) => parseNseBhavcopy([reportHeader, ...rows].join('\n'), '2026-12-18');
+  const valid = parse(reportRow).get('Q001')!;
+  assert.equal(valid.bar.adjustmentMode, 'RAW');
+  assert.equal(valid.bar.close, 103);
+  assert.equal(parse(reportRow, reportRow).size, 0);
+  for (const invalid of [
+    reportRow.replace('EQ', 'RR'), reportRow.replace('18-Dec', '17-Dec'),
+    reportRow.replace('104', '98'), reportRow.replace('200000', ''), reportRow.replace('200000', '-10'),
+  ]) assert.equal(parse(invalid).size, 0);
+});
+
+test('One NSE report covers matching RAW updates and mismatched previous closes use the regular provider', async t => {
+  await withTempServerAndDb(async ({ db }) => {
+    seedThreeStocks(db);
+    db.prepare("INSERT OR REPLACE INTO app_settings VALUES ('adjustment_mode', 'RAW', ?)").run(scanOptions.now.toISOString());
+    const fetched: string[] = [];
+    t.mock.method(providerManager, 'fetchV7DailyCandles', async (_db: unknown, { symbol }: { symbol: string }) => {
+      fetched.push(symbol);
+      return buildDailySeries(symbol).map(c => ({ ...c, adjustmentMode: 'RAW' }));
+    });
+    t.mock.method(providerManager, 'fetchV7Intraday30mCandles', async () => []);
+    const report = t.mock.method(globalThis, 'fetch', async (url: string) => {
+      assert.match(url, /sec_bhavdata_full_18122026.csv$/);
+      return new Response([reportHeader, reportRow, reportRow.replace('Q001', 'Q002'),
+        reportRow.replace('Q001', 'Q003').replace('100,', '200,')].join('\n'));
+    });
+    await runV7SyncAndScan(db, scanOptions);
+    assert.equal(report.mock.callCount(), 0);
+    assert.equal(fetched.length, 3);
+    fetched.length = 0;
+    await runV7SyncAndScan(db, { ...scanOptions, now: new Date('2026-12-18T19:00:00+05:30') });
+    assert.equal(report.mock.callCount(), 1);
+    assert.deepEqual(fetched, ['Q003']);
+    const rows = db.prepare("SELECT * FROM daily_candles WHERE source = 'NSE_BHAVCOPY'").all();
+    assert.equal(rows.length, 2);
+    assert.ok(rows.every(r => r.adjustment_mode === 'RAW' && r.close === 103 && r.session_date === '2026-12-18'));
+    const instrument = db.prepare("SELECT prev_close FROM instruments WHERE id = 'NSE:Q001'").get();
+    assert.equal(instrument?.prev_close, 100);
+  });
+});
+
+test('An active provider cooldown defers work for its full duration without empty-history verdicts', async t => {
+  await withTempServerAndDb(async ({ db, getJson }) => {
+    seedThreeStocks(db);
+    const until = new Date(Date.now() + 420_000).toISOString();
+    t.mock.method(providerManager.yahoo, 'getCooldownUntil', () => until);
+    const daily = t.mock.method(providerManager.yahoo, 'fetchHistoricalDaily', async () => []);
+    const intraday = t.mock.method(providerManager.yahoo, 'fetchHistorical30m', async () => []);
+    const run = await runV7SyncAndScan(db, { ...scanOptions, maxItemAttempts: 2 });
+    assert.equal(daily.mock.callCount() + intraday.mock.callCount(), 0);
+    assert.equal(run.progress.retryDueCount, 3);
+    assert.equal(run.isCompleteSnapshot, false);
+    const rows = db.prepare('SELECT next_retry_at FROM v7_scan_work_items WHERE run_id = ?').all(run.runId);
+    assert.ok(rows.every(row => String(row.next_retry_at) >= until));
+    const coverage = await getJson('/api/v7/coverage?universeId=NIFTY_500&runId=' + run.runId);
+    assert.equal(coverage.body.insufficient, 0);
   });
 });
