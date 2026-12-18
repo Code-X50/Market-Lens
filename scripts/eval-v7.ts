@@ -24,6 +24,7 @@
 
 import { fileURLToPath } from 'url';
 import path from 'path';
+import { addNseTradingDays, getSession30mSlotsForDate, isDailyCandleFinalAt } from '../server/jobs/calendar.ts';
 import { getDb } from '../server/database/db.ts';
 import type { BenchmarkCandle, DailyCandle, MarketCandle } from '../server/types.ts';
 import { V7_CONFIG } from '../server/quant/v7/config.ts';
@@ -367,8 +368,8 @@ export function resolveExecutableReplayFill(args: {
   deliveryLatencyMs?: number;
 }): ExecutableFillResolution {
   const signalMs = Date.parse(args.signalTime);
-  const pubDelay = args.publicationDelayMs ?? DEFAULT_PUBLICATION_DELAY_MS;
-  const delivDelay = args.deliveryLatencyMs ?? DEFAULT_DELIVERY_LATENCY_MS;
+  const pubDelay = Math.max(0, args.publicationDelayMs ?? DEFAULT_PUBLICATION_DELAY_MS);
+  const delivDelay = Math.max(0, args.deliveryLatencyMs ?? DEFAULT_DELIVERY_LATENCY_MS);
   const executableAfterMs = signalMs + pubDelay + delivDelay;
   const executableAfterIso = Number.isFinite(executableAfterMs)
     ? new Date(executableAfterMs).toISOString()
@@ -379,25 +380,24 @@ export function resolveExecutableReplayFill(args: {
     ? new Date(signalMs + 5.5 * 3600_000).toISOString().slice(0, 10)
     : '';
 
-  const finalM30 = args.m30
-    .filter((c) => c.isFinal !== false)
-    .sort((a, b) => a.candleStart.localeCompare(b.candleStart));
-
-  const firstSameDayExec = Number.isFinite(executableAfterMs)
-    ? finalM30.find((bar) => {
-        if (bar.sessionDate !== signalIstDate) return false;
-        const startMs = Date.parse(bar.candleStart);
-        return Number.isFinite(startMs) && startMs >= executableAfterMs && Number.isFinite(bar.open) && bar.open > 0;
-      })
+  // A missing opening bar cannot be replaced by a later, more convenient fill.
+  const expected = signalIstDate
+    ? getSession30mSlotsForDate(signalIstDate, true).find(slot => slot.startMs >= executableAfterMs)
     : undefined;
+  const firstSameDayExec = expected && args.m30.find(bar =>
+    bar.isFinal && bar.sessionDate === signalIstDate && bar.timeframe === '30m' &&
+    Date.parse(bar.candleStart) === expected.startMs && Date.parse(bar.candleEnd) === expected.endMs &&
+    Number.isFinite(bar.open) && bar.open > 0
+  );
 
   const finalDaily = args.daily
     .filter((d) => d.isFinal !== false)
     .sort((a, b) => a.sessionDate.localeCompare(b.sessionDate));
 
+  const nextSession = signalIstDate ? addNseTradingDays(signalIstDate, 1) : null;
   let nextDayIdx: number | null = null;
   for (let i = 0; i < finalDaily.length; i++) {
-    if (finalDaily[i].sessionDate > signalIstDate) {
+    if (finalDaily[i].sessionDate === nextSession && finalDaily[i].open > 0) {
       nextDayIdx = i;
       break;
     }
@@ -435,6 +435,7 @@ export function simulateReplayTrade(args: {
   entryBarIdx: number;
   stopPrice: number;
   mainResistance: number | null;
+  entrySessionBars?: MarketCandle[];
   overrideRawEntryPrice?: number | null;
   overrideEntryTimestamp?: string | null;
   fillMode?: 'INTRADAY_EXECUTABLE' | 'NEXT_DAY_OPEN';
@@ -445,7 +446,17 @@ export function simulateReplayTrade(args: {
   const fillMode = args.fillMode ?? 'NEXT_DAY_OPEN';
   const slippage = args.slippageSide ?? SLIPPAGE_SIDE;
   const roundTripCost = args.roundTripCost ?? ROUND_TRIP_COST;
-  const finalDaily = args.daily.filter((d) => d.isFinal !== false);
+  const finalDaily = args.daily.filter(d => d.isFinal).sort((a, b) => a.sessionDate.localeCompare(b.sessionDate));
+  const entryBar = finalDaily[args.entryBarIdx];
+  const intraday = fillMode === 'INTRADAY_EXECUTABLE';
+  const fillMs = Date.parse(args.overrideEntryTimestamp ?? '');
+  const sessionBars = new Map((args.entrySessionBars ?? [])
+    .filter(c => c.isFinal && c.timeframe === '30m' && c.sessionDate === entryBar?.sessionDate &&
+      c.symbol === args.symbol && c.instrumentId === entryBar.instrumentId)
+    .map(c => [Date.parse(c.candleStart), c]));
+  const sessionSlots = intraday && entryBar
+    ? getSession30mSlotsForDate(entryBar.sessionDate, true).filter(s => s.startMs >= fillMs)
+    : [];
 
   if (!Number.isFinite(args.stopPrice) || args.stopPrice <= 0) {
     return {
@@ -471,7 +482,8 @@ export function simulateReplayTrade(args: {
     };
   }
 
-  if (args.entryBarIdx < 0 || args.entryBarIdx >= finalDaily.length) {
+  if (!entryBar || (intraday && (sessionSlots[0]?.startMs !== fillMs ||
+      !sessionBars.has(fillMs) || sessionBars.get(fillMs)?.open !== args.overrideRawEntryPrice))) {
     return {
       engine: args.engine,
       symbol: args.symbol,
@@ -495,7 +507,6 @@ export function simulateReplayTrade(args: {
     };
   }
 
-  const entryBar = finalDaily[args.entryBarIdx];
   const rawEntry =
     typeof args.overrideRawEntryPrice === 'number' &&
     Number.isFinite(args.overrideRawEntryPrice) &&
@@ -504,7 +515,7 @@ export function simulateReplayTrade(args: {
       : entryBar.open;
 
   // Original structural stop is NEVER widened.
-  const stopPrice = Number(args.stopPrice.toFixed(2));
+  const stopPrice = args.stopPrice;
 
   // If the executable entry opens at or below the structural stop, setup was already invalidated by gap.
   if (rawEntry <= stopPrice) {
@@ -568,9 +579,23 @@ export function simulateReplayTrade(args: {
   let resolved = horizonIdx <= finalDaily.length - 1;
   let ambiguousBar = false;
 
-  for (let i = args.entryBarIdx; i <= lastAvailableIdx; i++) {
-    const bar = finalDaily[i];
-    const isEntryBar = i === args.entryBarIdx;
+  // The daily range contains highs/lows from before an intraday fill. Walk
+  // only the remaining slots on that day, then resume daily gap handling.
+  const path: Array<{ index: number; bar: DailyCandle | undefined }> = [];
+  for (const slot of sessionSlots) {
+    const bar = sessionBars.get(slot.startMs);
+    path.push({ index: args.entryBarIdx, bar: bar && Date.parse(bar.candleEnd) === slot.endMs ? bar : undefined });
+  }
+  for (let i = args.entryBarIdx + Number(intraday); i <= lastAvailableIdx; i++) {
+    path.push({ index: i, bar: finalDaily[i] });
+  }
+  for (const { index: i, bar } of path) {
+    if (!bar) {
+      resolved = false;
+      exitReason = 'UNRESOLVED_OPEN';
+      break;
+    }
+    const isEntryBar = bar === path[0].bar;
 
     // 1. Gap down through stop on a subsequent bar's open
     if (!isEntryBar && bar.open <= stopPrice) {
@@ -640,14 +665,14 @@ export function simulateReplayTrade(args: {
     entryPrice: Number(entryPrice.toFixed(2)),
     stopPrice,
     targetPrice: Number(target2r.toFixed(2)),
-    exitDate: finalDaily[exitIdx].sessionDate,
-    exitPrice: Number(netExit.toFixed(2)),
+    exitDate: resolved ? finalDaily[exitIdx].sessionDate : null,
+    exitPrice: resolved ? Number(netExit.toFixed(2)) : null,
     exitReason,
     resolved,
     ambiguousBar,
-    netReturnPct: netRetPct,
-    rMultiple: grossR,
-    netRMultiple: netR,
+    netReturnPct: resolved ? netRetPct : null,
+    rMultiple: resolved ? grossR : null,
+    netRMultiple: resolved ? netR : null,
     enteredBeforeResistance:
       args.mainResistance !== null ? entryPrice < args.mainResistance : false,
   };
@@ -757,12 +782,12 @@ export function runCausalSymbolReplay(args: {
     }
 
     const asOfSessionDate = new Date(asOfDate.getTime() + 5.5 * 3600_000).toISOString().slice(0, 10);
-    const asOfDaily = daily.filter((c) => c.sessionDate <= asOfSessionDate);
+    const asOfDaily = daily.filter(c => isDailyCandleFinalAt(c.sessionDate, asOfDate));
     const asOfM30 = m30.filter((c) => {
       const endMs = Date.parse(c.candleEnd ?? c.candleStart);
       return Number.isFinite(endMs) && endMs <= asOfDate.getTime();
     });
-    const asOfBench = bench.filter((c) => c.sessionDate <= asOfSessionDate);
+    const asOfBench = bench.filter(c => isDailyCandleFinalAt(c.sessionDate, asOfDate));
 
     const ev = evaluateV7Symbol({
       symbol,
@@ -886,8 +911,8 @@ export function runCausalSymbolReplay(args: {
     : m30;
   const scopedBench = finalSession ? bench.filter((c) => c.sessionDate <= finalSession) : bench;
 
-  if (scopedDaily.length < V7_CONFIG.requiredBars['1d']) {
-    const reason = `${instrumentId} has only ${scopedDaily.length} finalized daily bars (< required ${V7_CONFIG.requiredBars['1d']}). Real historical data must be synced first; no candles were fabricated.`;
+  if (!sessions.length || scopedDaily.length < V7_CONFIG.requiredBars['1d']) {
+    const reason = !sessions.length ? 'No finalized sessions in the requested range.' : `${instrumentId} has only ${scopedDaily.length} finalized daily bars (< required ${V7_CONFIG.requiredBars['1d']}). Real historical data must be synced first; no candles were fabricated.`;
     return {
       symbol,
       instrumentId,
@@ -928,7 +953,10 @@ export function runCausalSymbolReplay(args: {
     };
   }
 
-  if (args.requireFinalSession30m && finalSession && finalSession30mBars.length === 0) {
+  const expectedSlots = finalSession ? getSession30mSlotsForDate(finalSession, true) : [];
+  if (args.requireFinalSession30m && finalSession && (!expectedSlots.length ||
+      expectedSlots.some(slot => !finalSession30mBars.some(c =>
+        Date.parse(c.candleStart) === slot.startMs && Date.parse(c.candleEnd) === slot.endMs)))) {
     const reason = `Missing real 30M intraday bars for final session ${finalSession} (available 30M range: ${available30mRange.first ?? 'none'}..${available30mRange.last ?? 'none'}). No candles were fabricated.`;
     return {
       symbol,
@@ -1242,6 +1270,7 @@ function runCaseE(db: ReturnType<typeof getDb>, bench: BenchmarkCandle[]) {
                   signalTime,
                   daily,
                   entryBarIdx: i,
+                  entrySessionBars: dayBars30m,
                   overrideRawEntryPrice: execFill.intradayRawFillPrice,
                   overrideEntryTimestamp: execFill.intradayFillBarStart,
                   fillMode: 'INTRADAY_EXECUTABLE',
@@ -1271,7 +1300,7 @@ function runCaseE(db: ReturnType<typeof getDb>, bench: BenchmarkCandle[]) {
                 symbol: r.symbol,
                 signalTime,
                 daily,
-                entryBarIdx: execFill.nextDayOpenBarIdx ?? i + 1,
+                entryBarIdx: execFill.nextDayOpenBarIdx ?? -1,
                 fillMode: 'NEXT_DAY_OPEN',
                 stopPrice: evIntraday.activePlan.invalidationLevel,
                 mainResistance: evIntraday.activePlan.mainPivot,

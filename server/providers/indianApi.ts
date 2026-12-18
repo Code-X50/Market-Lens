@@ -24,7 +24,6 @@ import {
 } from './types.ts';
 
 const INDIANAPI_ANALYST_BASE = 'https://analyst.indianapi.in';
-const INDIANAPI_STOCK_BASE = 'https://stock.indianapi.in';
 
 const finiteNumSchema = z.union([z.number(), z.string()]).transform((val, ctx) => {
   const n = typeof val === 'number' ? val : Number(val.trim());
@@ -459,7 +458,7 @@ export class IndianApiProvider implements MarketDataProvider {
     const cleanSymbol = params.symbol.trim().toUpperCase();
     if (!cleanSymbol) return [];
 
-    const dedupeKey = `${this.id}:${params.exchange}:${cleanSymbol}:30m:${Math.floor(params.toMs / 300_000)}`;
+    const dedupeKey = `${this.id}:${params.exchange}:${cleanSymbol}:30m:${params.adjustmentMode}:${params.includeShortenedClosingCandle}:${params.fromMs}:${Math.floor(params.toMs / 300_000)}`;
     const existing = this.inFlight.get(dedupeKey);
     if (existing) return await existing;
 
@@ -531,8 +530,8 @@ export class IndianApiProvider implements MarketDataProvider {
           );
         }
 
-        this.lastSuccessAt = new Date().toISOString();
         if (parsed.candles.length > 0) {
+          this.lastSuccessAt = new Date().toISOString();
           this.lastVerifiedCandle = parsed.candles[parsed.candles.length - 1].candleStart;
         }
         return parsed.candles.filter((c) => Date.parse(c.candleStart) >= params.fromMs - 86400_000);
@@ -669,46 +668,23 @@ export class IndianApiProvider implements MarketDataProvider {
     this.clearAuthDisabled();
     if (Date.now() < this.cooldownUntilMs) return this.getCachedStatus();
 
-    const startedAt = Date.now();
+    // Quote access alone cannot verify the intraday endpoint used by the scanner.
     try {
-      await this.acquireSlot();
-      try {
-        const res = await fetchWithTimeoutAndBackoff(
-          `${INDIANAPI_STOCK_BASE}/stock?name=RELIANCE`,
-          {
-            headers: {
-              Accept: 'application/json',
-              'X-Api-Key': key,
-            },
-          },
-          this.id,
-          1,
-          10_000,
-          { retry429: false }
-        );
-        const elapsed = Math.max(1, Date.now() - startedAt);
-        this.avgResponseMs = this.avgResponseMs > 0 ? this.avgResponseMs * 0.8 + elapsed * 0.2 : elapsed;
-
-        if (res.status === 401 || res.status === 403) {
-          const reason = `IndianAPI key rejected (HTTP ${res.status})`;
-          this.markAuthDisabled(reason);
-          return this.getCachedStatus();
-        }
-        if (!res.ok) {
-          throw new ProviderError(this.id, 'UNAVAILABLE', `IndianAPI HTTP ${res.status}`, {
-            statusCode: res.status,
-          });
-        }
-        this.lastSuccessAt = new Date().toISOString();
-        return {
-          ...this.getCachedStatus(),
-          status: 'CONNECTION_VERIFIED',
-          message: `Connection verified via stock.indianapi.in (${elapsed}ms). ${this.capabilities.tierNote}`,
-          checkedAt,
-        };
-      } finally {
-        this.releaseSlot();
-      }
+      const toMs = Date.now();
+      const bars = await this.fetchHistorical30m({
+        symbol: 'RELIANCE', exchange: 'NSE', fromMs: toMs - 5 * 86400_000,
+        toMs, adjustmentMode: 'TRADINGVIEW_ADJUSTED',
+      });
+      const latest = bars.at(-1)?.candleStart;
+      return {
+        ...this.getCachedStatus(),
+        status: latest ? 'CONNECTION_VERIFIED' : 'DEGRADED',
+        latestAvailableSession: latest ?? null,
+        message: latest
+          ? `IndianAPI intraday verified through ${latest}.`
+          : 'IndianAPI did not return complete RELIANCE 30M candles.',
+        checkedAt,
+      };
     } catch (err) {
       const code = err instanceof ProviderError ? err.code : null;
       if (code === 'HTTP_429' || code === 'RATE_LIMITED') {

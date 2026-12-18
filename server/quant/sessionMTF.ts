@@ -18,6 +18,7 @@
  */
 
 import { MARKET_CONFIG, type Nse2hSlot } from '../config/market.ts';
+import { getSession2hBucketsForDate, isWeeklyBarFinalAt } from '../jobs/calendar.ts';
 import type { BenchmarkCandle, DailyCandle, MarketCandle } from '../types.ts';
 import { istDateTimeToUtcMs, toIstDateAndHHMM } from './session1h.ts';
 
@@ -77,25 +78,11 @@ export function getNse2hSlotsForDate(
   sessionDate: string,
   includeShortenedClosingCandle = MARKET_CONFIG.includeShortenedClosingCandle
 ): Nse2hSlot[] {
-  return NSE_2H_SLOT_DEFINITIONS.filter(
-    (s) => includeShortenedClosingCandle || !s.isSessionPartial
-  ).map((def) => {
-    const startMs = istDateTimeToUtcMs(sessionDate, def.startIst);
-    const endMs = istDateTimeToUtcMs(sessionDate, def.endIst);
-    return {
-      slotIndex: def.slotIndex,
-      sessionDate,
-      startTimeIst: def.startIst,
-      endTimeIst: def.endIst,
-      candleStart: new Date(startMs).toISOString(),
-      candleEnd: new Date(endMs).toISOString(),
-      startMs,
-      endMs,
-      durationMinutes: def.durationMinutes,
-      isSessionPartial: def.isSessionPartial,
-      isShortenedClosingCandle: def.isSessionPartial,
-    };
-  });
+  return getSession2hBucketsForDate(sessionDate, includeShortenedClosingCandle).map(bucket => ({
+    ...bucket,
+    slotIndex: bucket.bucketIndex,
+    isShortenedClosingCandle: bucket.isSessionPartial,
+  }));
 }
 
 /**
@@ -156,46 +143,27 @@ export function aggregate30mToNse2h(
     }
   >();
 
+  const sessionSlots = new Map<string, Nse2hSlot[]>();
   for (const c of candles30m) {
-    if (c.timeframe !== '30m' || !c.candleStart) continue;
+    if (c.timeframe !== '30m' || !c.isFinal || !c.candleStart) continue;
     const startMs = Date.parse(c.candleStart);
     if (!Number.isFinite(startMs)) continue;
-    const { sessionDate, minuteOfDay } = toIstDateAndHHMM(startMs);
-
-    const def = NSE_2H_SLOT_DEFINITIONS.find(
-      (d) => minuteOfDay >= d.startMinuteOfDay && minuteOfDay < d.endMinuteOfDay
-    );
-    if (!def || (!includeShort && def.isSessionPartial)) continue;
-
-    const slotStartMs = istDateTimeToUtcMs(sessionDate, def.startIst);
-    const slotEndMs = istDateTimeToUtcMs(sessionDate, def.endIst);
-    const key = `${c.instrumentId}:${sessionDate}:${def.slotIndex}`;
-
+    if (!sessionSlots.has(c.sessionDate)) {
+      sessionSlots.set(c.sessionDate, getNse2hSlotsForDate(c.sessionDate, includeShort));
+    }
+    const slot = sessionSlots.get(c.sessionDate)!.find(s => startMs >= s.startMs && startMs < s.endMs);
+    if (!slot || (startMs - slot.startMs) % 1_800_000 !== 0 ||
+        Date.parse(c.candleEnd) !== Math.min(slot.endMs, startMs + 1_800_000)) continue;
+    const key = `${c.instrumentId}:${c.sessionDate}:${slot.slotIndex}`;
     if (!buckets.has(key)) {
-      buckets.set(key, {
-        slot: {
-          slotIndex: def.slotIndex,
-          sessionDate,
-          startTimeIst: def.startIst,
-          endTimeIst: def.endIst,
-          candleStart: new Date(slotStartMs).toISOString(),
-          candleEnd: new Date(slotEndMs).toISOString(),
-          startMs: slotStartMs,
-          endMs: slotEndMs,
-          durationMinutes: def.durationMinutes,
-          isSessionPartial: def.isSessionPartial,
-          isShortenedClosingCandle: def.isSessionPartial,
-        },
-        expected30mBars: def.expected30mBars,
-        items: [],
-      });
+      buckets.set(key, { slot, expected30mBars: Math.ceil(slot.durationMinutes / 30), items: [] });
     }
     buckets.get(key)!.items.push(c);
   }
 
   const out: MarketCandle[] = [];
   let skippedIncompleteBuckets = 0;
-  const nowIso = new Date().toISOString();
+  const nowIso = new Date(nowMs).toISOString();
 
   for (const { slot, expected30mBars, items } of buckets.values()) {
     if (slot.endMs > nowMs) {
@@ -204,8 +172,8 @@ export function aggregate30mToNse2h(
     }
 
     // Deduplicate constituent 30m bars by candleStart
-    const dedup = new Map<string, MarketCandle>();
-    for (const item of items) dedup.set(item.candleStart, item);
+    const dedup = new Map<number, MarketCandle>();
+    for (const item of items) dedup.set(Date.parse(item.candleStart), item);
     const sorted = Array.from(dedup.values()).sort((a, b) => a.candleStart.localeCompare(b.candleStart));
 
     if (requireComplete && sorted.length < expected30mBars) {
@@ -337,25 +305,13 @@ export function aggregateDailyToWeekly(
   const excludeIncomplete = options.excludeIncompleteCurrentWeek ?? true;
 
   // Determine current IST date & current ISO trading week
-  const todayIst = new Intl.DateTimeFormat('en-CA', {
-    timeZone: MARKET_CONFIG.timezone,
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit',
-  }).format(now);
-  const currentTimeIst = new Intl.DateTimeFormat('en-GB', {
-    timeZone: MARKET_CONFIG.timezone,
-    hour: '2-digit',
-    minute: '2-digit',
-    hour12: false,
-  }).format(now);
-  const currentWeek = getIsoTradingWeekKey(todayIst);
-  const todayFriEndMs = istDateTimeToUtcMs(currentWeek.weekEndDate, '15:30');
-  const currentWeekCompleted = now.getTime() >= todayFriEndMs || (todayIst > currentWeek.weekEndDate && currentTimeIst >= '00:00');
+  const currentWeek = getIsoTradingWeekKey(toIstDateAndHHMM(now.getTime()).sessionDate);
+  const currentWeekCompleted = isWeeklyBarFinalAt(currentWeek.weekStartDate, now);
 
   // Deduplicate daily candles by sessionDate
   const byDate = new Map<string, DailyCandle>();
   for (const c of dailyCandles) {
+    if (c.isFinal === false) continue;
     if (!(c.open > 0 && c.high > 0 && c.low > 0 && c.close > 0) || c.high < c.low) continue;
     byDate.set(c.sessionDate, c);
   }

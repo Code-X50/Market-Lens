@@ -7,6 +7,7 @@ import { getDb, resetDbForTests } from '../../server/database/db.ts';
 import {
   DAILY_SESSION_BOUNDARIES_IST,
   getLatestExpectedCompletedSession,
+  getLatestFinalDailySession,
   getNextScheduled30mSync,
   getSession30mSlotsForDate,
   isDailyCandleFinalAt,
@@ -14,6 +15,7 @@ import {
 } from '../../server/jobs/calendar.ts';
 import {
   getSchedulerBacklogCount,
+  getSchedulerStatus,
   resetSchedulerRuntimeStateForTests,
   runAutomated30mCycle,
   runSchedulerTick,
@@ -22,6 +24,8 @@ import { providerManager } from '../../server/providers/manager.ts';
 import { ProviderError } from '../../server/providers/types.ts';
 import {
   claimNextSqliteWorkBatch,
+  isV7SyncRunning,
+  startV7SyncAndScanAsync,
   commitFencedV7WorkItem,
   DEFAULT_WORK_LEASE_MS,
   recoverInterruptedV7Runs,
@@ -173,7 +177,8 @@ test('V7.2 Stage 4.1: Unified V7 scheduler removes legacy double-download, enfor
     providerManager.yahoo.fetchHistorical30m = async (req) => {
       m30Calls.set(req.symbol, (m30Calls.get(req.symbol) ?? 0) + 1);
       if (failAllIntraday) throw new ProviderError('YAHOO', 'TIMEOUT', 'Simulated intraday timeout');
-      return build30mSeries(req.symbol, DATES_280.slice(-15));
+      // Keep at least 50 full 2h bars even with the shortened closing candle disabled.
+      return build30mSeries(req.symbol, DATES_280.slice(-20));
     };
     providerManager.yahoo.fetchBenchmarkHistory = async () => [];
     providerManager.yahoo.fetchBenchmarkHistory30m = async () => [];
@@ -239,6 +244,31 @@ test('V7.2 Stage 4.1: Unified V7 scheduler removes legacy double-download, enfor
       });
       assert.equal(dupCycle.skipped, true, 'Already-completed V7 slot must be deduplicated');
       assert.equal(dupCycle.v7RunId ?? dupCycle.reusedV7RunId, okCycle.v7RunId, 'Must return the completed V7 run ID');
+
+      const now = new Date('2026-12-17T10:47:00+05:30');
+      const normal30m = providerManager.yahoo.fetchHistorical30m;
+      providerManager.yahoo.fetchHistorical30m = req => req.symbol === 'S4A' ? Promise.resolve([]) : normal30m(req);
+      const missing = await runAutomated30mCycle({
+        db, now, force: true, skipMembershipRefresh: true, skipBenchmarks: true
+      });
+      assert.equal(missing.candleSynced, false);
+      providerManager.yahoo.fetchHistorical30m = normal30m;
+      const retry = await runV7SyncAndScan(db, { mode: 'RETRY_MISSING', now, skipBenchmarks: true });
+      assert.equal(retry.progress.totalSymbols, 1, 'A stale intraday series needs retry despite enough older bars');
+      assert.match(retry.progress.message, /Merged \+1/);
+      const published = getSchedulerStatus(db).lastPublishedSnapshotId;
+      assert.ok(published?.startsWith('v7_pub_'));
+      assert.equal(db.prepare('SELECT COUNT(*) AS n FROM v7_run_evaluations WHERE run_id = ?').get(published!)?.n, 3);
+      await runV7SyncAndScan(db, { mode: 'RETRY_MISSING', now, skipBenchmarks: true });
+      assert.equal(isV7SyncRunning(), false, 'An empty retry must release the in-memory job lock');
+      db.prepare("UPDATE app_settings SET value='false' WHERE key='include_shortened_closing_candle'").run();
+      const closeRun = await runV7SyncAndScan(db, {
+        now: new Date('2026-12-17T15:32:00+05:30'), skipBenchmarks: true
+      });
+      assert.equal(closeRun.progress.triggerEligibleCount, 3, 'The disabled closing slot is optional for 30m and 2h');
+      assert.throws(() => startV7SyncAndScanAsync(db, {
+        now, resumeRunId: okCycle.v7RunId!, mode: 'SCHEDULED_30M'
+      }), { status: 409 });
     } finally {
       providerManager.yahoo.fetchHistoricalDaily = origDaily;
       providerManager.yahoo.fetchHistorical30m = orig30m;
@@ -544,9 +574,68 @@ test('V7.2 Stage 4.3: Provider routing through providerManager handles timeout, 
       const afterEod = getLatestExpectedCompletedSession(new Date('2026-12-17T18:35:00+05:30'));
       assert.equal(beforeEod, '2026-12-16');
       assert.equal(afterEod, '2026-12-17');
+      const earlyEod = new Date('2026-12-17T15:46:00+05:30');
+      assert.equal(getLatestFinalDailySession(earlyEod), '2026-12-17');
+      assert.equal(getLatestExpectedCompletedSession(earlyEod), '2026-12-16');
     } finally {
       providerManager.yahoo.fetchHistoricalDaily = origDaily;
       providerManager.yahoo.fetchHistorical30m = orig30m;
     }
+  });
+});
+
+test('V7 fallback rejects malformed and unfinished candles before selecting a provider', async t => {
+  await withTempDb(async db => {
+    const day = '2026-12-17';
+    const now = new Date(day + 'T10:17:00+05:30');
+    const bars = build30mSeries('AAA', [day]);
+    t.mock.method(providerManager.yahoo, 'fetchHistorical30m', async () => {
+      throw new ProviderError('YAHOO', 'HTTP_429', '429');
+    });
+    t.mock.method(providerManager.datacedar, 'isEnabled', () => true);
+    t.mock.method(providerManager.datacedar, 'fetchHistorical30m', async () => [
+      { ...bars[1], durationMinutes: 15, source: 'DATACEDAR' },
+    ]);
+    t.mock.method(providerManager.indianApi, 'isEnabled', () => true);
+    t.mock.method(providerManager.indianApi, 'fetchHistorical30m', async () =>
+      bars.map(bar => ({ ...bar, source: 'INDIANAPI' })));
+    const params = { symbol: 'AAA', exchange: 'NSE', adjustmentMode: 'TRADINGVIEW_ADJUSTED' } as const;
+    const result = await providerManager.fetchV7Intraday30mCandles(db, {
+      ...params, fromMs: Date.parse(day), toMs: now.getTime(), includeShortenedClosingCandle: true
+    });
+    assert.deepEqual(result.map(r => r.candleStart), bars.slice(0, 2).map(b => b.candleStart));
+    assert.equal(result[1].source, 'INDIANAPI');
+
+    const daily = buildDailySeries('AAA');
+    t.mock.method(providerManager.yahoo, 'fetchHistoricalDaily', async () => daily.slice(0, -2));
+    t.mock.method(providerManager.eodhd, 'isEnabled', () => true);
+    t.mock.method(providerManager.eodhd, 'fetchHistoricalDaily', async () =>
+      daily.map(bar => ({ ...bar, source: 'EODHD' })));
+    const latest = (await providerManager.fetchV7DailyCandles(db, {
+      ...params, now, from: '2026-12-01', to: day
+    })).at(-1);
+    assert.equal(latest?.source, 'EODHD');
+    assert.equal(latest?.sessionDate, '2026-12-16');
+  });
+});
+
+test('V7 failed evaluation write rolls back the worker completion and permits immediate resume', async t => {
+  await withTempDb(async db => {
+    t.mock.method(providerManager.yahoo, 'fetchHistoricalDaily', async () => []);
+    t.mock.method(providerManager.yahoo, 'fetchHistorical30m', async () => []);
+    db.exec(`CREATE TRIGGER deny_eval BEFORE INSERT ON v7_run_evaluations
+      BEGIN SELECT RAISE(ABORT, 'evaluation failed'); END;`);
+    const options = { symbols: ['ABB'], skipBenchmarks: true, now: new Date('2026-12-17T10:17:00+05:30') };
+    await assert.rejects(runV7SyncAndScan(db, options), /evaluation failed/);
+    assert.equal(isV7SyncRunning(), false);
+    const work = db.prepare('SELECT run_id, state, worker_id FROM v7_scan_work_items').get();
+    assert.equal(work?.state, 'RETRY_SCHEDULED');
+    assert.equal(work?.worker_id, null);
+    for (const table of ['v7_evaluations', 'v7_run_evaluations', 'v7_alert_outbox']) {
+      assert.equal(db.prepare(`SELECT COUNT(*) AS n FROM ${table}`).get()?.n, 0);
+    }
+    db.exec('DROP TRIGGER deny_eval');
+    const resumed = await runV7SyncAndScan(db, { ...options, resumeRunId: String(work?.run_id) });
+    assert.equal(resumed.progress.processedSymbols, 1);
   });
 });

@@ -15,13 +15,14 @@ import {
 import { AuthGate } from './components/AuthGate';
 import { apiFetch, getAuthToken, setAuthToken } from './lib/api';
 import { Dashboard } from './pages/Dashboard';
-import { MarketScanner } from './pages/MarketScanner';
-import { Settings } from './pages/Settings';
-import { StockDetails } from './pages/StockDetails';
-import { Watchlist } from './pages/Watchlist';
 import { formatInr, formatIstShort, type V7DashboardResponse, type V7PersistedAlert } from './v7Types';
 
 type Destination = 'dashboard' | 'scanner' | 'watchlist' | 'settings' | 'stock';
+
+const MarketScanner = React.lazy(() => import('./pages/MarketScanner').then(m => ({ default: m.MarketScanner })));
+const Settings = React.lazy(() => import('./pages/Settings').then(m => ({ default: m.Settings })));
+const StockDetails = React.lazy(() => import('./pages/StockDetails').then(m => ({ default: m.StockDetails })));
+const Watchlist = React.lazy(() => import('./pages/Watchlist').then(m => ({ default: m.Watchlist })));
 
 const queryClient = new QueryClient({
   defaultOptions: {
@@ -415,36 +416,38 @@ const Shell: React.FC<{ onLogout: () => void }> = ({ onLogout }) => {
       )}
 
       {/* Main Content */}
-      <main className="flex-1 max-w-7xl mx-auto w-full px-3 sm:px-5 py-5">
-        {dest === 'dashboard' && (
-          <Dashboard
-            data={dash}
-            isLoading={dashboardQuery.isLoading}
-            selectedUniverse={selectedUniverse}
-            onUniverseChange={setSelectedUniverse}
-            onSelectSymbol={(sym) => navigate('stock', sym)}
-          />
-        )}
-        {dest === 'scanner' && (
-          <MarketScanner
-            selectedUniverse={selectedUniverse}
-            onUniverseChange={setSelectedUniverse}
-            onSelectSymbol={(sym) => navigate('stock', sym)}
-          />
-        )}
-        {dest === 'watchlist' && (
-          <Watchlist onSelectSymbol={(sym) => navigate('stock', sym)} />
-        )}
-        {dest === 'settings' && (
-          <Settings selectedUniverse={selectedUniverse} />
-        )}
-        {dest === 'stock' && activeSymbol && (
-          <StockDetails
-            symbol={activeSymbol}
-            onBack={() => navigate('dashboard')}
-          />
-        )}
-      </main>
+      <React.Suspense fallback={<div role="status" className="mx-auto py-5">Loading…</div>}>
+        <main className="flex-1 max-w-7xl mx-auto w-full px-3 sm:px-5 py-5">
+          {dest === 'dashboard' && (
+            <Dashboard
+              data={dash}
+              isLoading={dashboardQuery.isLoading}
+              selectedUniverse={selectedUniverse}
+              onUniverseChange={setSelectedUniverse}
+              onSelectSymbol={(sym) => navigate('stock', sym)}
+            />
+          )}
+          {dest === 'scanner' && (
+            <MarketScanner
+              selectedUniverse={selectedUniverse}
+              onUniverseChange={setSelectedUniverse}
+              onSelectSymbol={(sym) => navigate('stock', sym)}
+            />
+          )}
+          {dest === 'watchlist' && (
+            <Watchlist onSelectSymbol={(sym) => navigate('stock', sym)} />
+          )}
+          {dest === 'settings' && (
+            <Settings selectedUniverse={selectedUniverse} />
+          )}
+          {dest === 'stock' && activeSymbol && (
+            <StockDetails
+              symbol={activeSymbol}
+              onBack={() => navigate('dashboard')}
+            />
+          )}
+        </main>
+      </React.Suspense>
     </div>
   );
 };

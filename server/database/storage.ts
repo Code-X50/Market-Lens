@@ -34,7 +34,7 @@ export function resolveStorageConfig(env: NodeJS.ProcessEnv = process.env): Reso
   if (isPostgresUrl(rawSqlitePath)) {
     throw new Error(
       'Invalid storage configuration: SQLITE_PATH contains a PostgreSQL connection URL. ' +
-        'Set DB_BACKEND=postgres and DATABASE_URL instead so MarketLens never opens an accidental empty SQLite file.'
+        'Use a local file path. DATABASE_URL is reserved for PostgreSQL migration and verification.'
     );
   }
 
@@ -65,7 +65,7 @@ export function resolveStorageConfig(env: NodeJS.ProcessEnv = process.env): Reso
       isEphemeralWarning = true;
       warnings.push(
         'SQLite is active on a cloud/container runtime whose local filesystem may be ephemeral across redeploys. ' +
-          'Configure persistent PostgreSQL (DB_BACKEND=postgres + DATABASE_URL) for production durability.'
+          'Mount a persistent volume at SQLITE_PATH. PostgreSQL is only available for migration and verification.'
       );
     }
     if (sqlitePath && /^\/tmp(\/|$)/.test(sqlitePath)) {
@@ -106,7 +106,7 @@ export interface StorageHealthReport {
 }
 
 const BACKUP_RESTORE_GUIDANCE =
-  'Create consistent backups with VACUUM INTO (or scripts/migrate-sqlite-to-pg.ts --dry-run / --execute). On corruption, preserve .db/-wal/-shm originals untouched and restore from your last verified backup.';
+  'Create consistent SQLite backups with VACUUM INTO. Migration dry runs do not create backups. On corruption, preserve .db/-wal/-shm originals untouched and restore from your last verified backup.';
 
 /**
  * Records a server boot ID on actual server startup.

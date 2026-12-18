@@ -713,16 +713,13 @@ export async function syncOfficialNiftyUniverses(
 
   for (const feed of targets) {
     try {
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), timeoutMs);
       const res = await fetch(feed.url, {
-        signal: controller.signal,
+        signal: AbortSignal.timeout(timeoutMs),
         headers: {
           'User-Agent': 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36',
           Accept: 'text/csv,text/plain,*/*',
         },
       });
-      clearTimeout(timer);
 
       if (!res.ok) {
         results.push({

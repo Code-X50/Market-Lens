@@ -87,6 +87,7 @@ export const MarketScanner: React.FC<MarketScannerProps> = ({
     setExportErr(null);
     try {
       const qs = buildQueryParams(false);
+      if (scannerQuery.data?.runId) qs.set('runId', scannerQuery.data.runId);
       const token = getAuthToken();
       const headers = new Headers();
       if (token) headers.set('Authorization', `Bearer ${token}`);
@@ -114,7 +115,7 @@ export const MarketScanner: React.FC<MarketScannerProps> = ({
   const totalPages = data?.totalPages ?? 1;
   const currentPage = data?.page ?? page;
   const startRow = data && data.filteredCount > 0 ? (currentPage - 1) * (data.pageSize ?? pageSize) + 1 : 0;
-  const endRow = data ? Math.min(data.filteredCount, startRow + data.items.length - 1) : 0;
+  const endRow = data && data.filteredCount > 0 ? Math.min(data.filteredCount, startRow + data.items.length - 1) : 0;
 
   return (
     <div className="space-y-4">

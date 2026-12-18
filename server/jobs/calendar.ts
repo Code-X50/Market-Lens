@@ -2,7 +2,7 @@
  * NSE India Trading Calendar & 30M / 1H / EOD Availability Helper (Asia/Kolkata).
  */
 import { MARKET_CONFIG, type Nse1hSlot, type Nse30mSlot } from '../config/market.ts';
-import { getNse1hSlotsForDate } from '../quant/session1h.ts';
+import { getNse1hSlotsForDate, toIstDateAndHHMM, formatIstSessionDate } from '../quant/session1h.ts';
 import { getNse30mSlotsForDate } from '../quant/session30m.ts';
 
 const NSE_HOLIDAYS = new Set<string>([
@@ -84,13 +84,7 @@ function buildCustomSession30mSlots(session: SpecialTradingSession): Nse30mSlot[
   while (cursor < endMs) {
     const next = Math.min(cursor + 30 * 60_000, endMs);
     const durMin = Math.round((next - cursor) / 60_000);
-    const fmt = (ms: number) =>
-      new Intl.DateTimeFormat('en-GB', {
-        timeZone: MARKET_CONFIG.timezone,
-        hour: '2-digit',
-        minute: '2-digit',
-        hour12: false,
-      }).format(new Date(ms));
+    const fmt = (ms: number) => toIstDateAndHHMM(ms).hhmm;
     const isPartial = durMin < 30;
     slots.push({
       slotIndex,
@@ -178,11 +172,8 @@ export function isNseTradingDay(dateStr: string): boolean {
   if (isNseHoliday(dateStr)) return false;
   const d = new Date(`${dateStr}T12:00:00+05:30`);
   const day = d.getUTCDay();
-  const weekday = new Intl.DateTimeFormat('en-US', {
-    timeZone: 'Asia/Kolkata',
-    weekday: 'short',
-  }).format(d);
-  return weekday !== 'Sat' && weekday !== 'Sun' && day >= 0;
+  // Noon IST always falls on the same UTC date.
+  return day >= 1 && day <= 5;
 }
 
 export function addNseTradingDays(startDateStr: string, tradingDays: number): string {
@@ -191,12 +182,7 @@ export function addNseTradingDays(startDateStr: string, tradingDays: number): st
   const target = Math.max(0, Math.floor(tradingDays));
   while (added < target) {
     cursor = new Date(cursor.getTime() + 86400 * 1000);
-    const candidate = new Intl.DateTimeFormat('en-CA', {
-      timeZone: 'Asia/Kolkata',
-      year: 'numeric',
-      month: '2-digit',
-      day: '2-digit',
-    }).format(cursor);
+    const candidate = formatIstSessionDate(cursor.getTime());
     if (isNseTradingDay(candidate)) {
       added++;
       if (added === target) return candidate;
@@ -212,6 +198,11 @@ export const DAILY_SESSION_BOUNDARIES_IST = {
 } as const;
 
 export function isDailyCandleFinalAt(sessionDate: string, now = new Date()): boolean {
+  const special = getSpecialTradingSession(sessionDate);
+  if (special) {
+    const close = Date.parse(`${sessionDate}T${special.closeIst}:00+05:30`);
+    return now.getTime() >= close + 15 * 60_000;
+  }
   const ist = getIstNowAt(now);
   if (sessionDate < ist.date) return true;
   if (sessionDate > ist.date) return false;
@@ -225,12 +216,7 @@ export function isWeeklyBarFinalAt(weekMondayDate: string, now = new Date()): bo
   let lastTradingDay: string | null = null;
   for (let offset = 0; offset < 7; offset++) {
     const d = new Date(mon.getTime() + offset * 86400 * 1000);
-    const iso = new Intl.DateTimeFormat('en-CA', {
-      timeZone: 'Asia/Kolkata',
-      year: 'numeric',
-      month: '2-digit',
-      day: '2-digit',
-    }).format(d);
+    const iso = formatIstSessionDate(d.getTime());
     if (isNseTradingDay(iso)) {
       lastTradingDay = iso;
     }
@@ -239,20 +225,24 @@ export function isWeeklyBarFinalAt(weekMondayDate: string, now = new Date()): bo
   return isDailyCandleFinalAt(lastTradingDay, now);
 }
 
+// Try a newly finalized EOD bar as soon as available. Until the later EOD
+// deadline, a provider still returning the previous session is not overdue.
+export function getLatestFinalDailySession(now: Date): string {
+  const today = getIstNowAt(now).date;
+  return isNseTradingDay(today) && isDailyCandleFinalAt(today, now)
+    ? today : getLatestExpectedCompletedSession(now);
+}
+
 export function getLatestExpectedCompletedSession(now = new Date()): string {
   const ist = getIstNowAt(now);
   let cursor = new Date(`${ist.date}T12:00:00+05:30`);
   const hhmmNum = Number(ist.timeHHMM.replace(':', ''));
-  if (!isNseTradingDay(ist.date) || hhmmNum < DAILY_SESSION_BOUNDARIES_IST.eodExpectedHHMM) {
+  if (!isNseTradingDay(ist.date) || hhmmNum < DAILY_SESSION_BOUNDARIES_IST.eodExpectedHHMM ||
+      !isDailyCandleFinalAt(ist.date, now)) {
     cursor = new Date(cursor.getTime() - 86400 * 1000);
   }
   for (let i = 0; i < 15; i++) {
-    const candidate = new Intl.DateTimeFormat('en-CA', {
-      timeZone: 'Asia/Kolkata',
-      year: 'numeric',
-      month: '2-digit',
-      day: '2-digit',
-    }).format(cursor);
+    const candidate = formatIstSessionDate(cursor.getTime());
     if (isNseTradingDay(candidate)) return candidate;
     cursor = new Date(cursor.getTime() - 86400 * 1000);
   }
@@ -305,24 +295,8 @@ export function getMarketSessionStatus(now = new Date()): {
 }
 
 export function getIstNowAt(now = new Date()): { date: string; timeHHMM: string; dayOfWeek: number } {
-  const date = new Intl.DateTimeFormat('en-CA', {
-    timeZone: MARKET_CONFIG.timezone,
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit',
-  }).format(now);
-  const timeHHMM = new Intl.DateTimeFormat('en-GB', {
-    timeZone: MARKET_CONFIG.timezone,
-    hour: '2-digit',
-    minute: '2-digit',
-    hour12: false,
-  }).format(now);
-  const weekday = new Intl.DateTimeFormat('en-US', {
-    timeZone: MARKET_CONFIG.timezone,
-    weekday: 'short',
-  }).format(now);
-  const dayMap: Record<string, number> = { Sun: 0, Mon: 1, Tue: 2, Wed: 3, Thu: 4, Fri: 5, Sat: 6 };
-  return { date, timeHHMM, dayOfWeek: dayMap[weekday] ?? 1 };
+  const { sessionDate: date, hhmm: timeHHMM } = toIstDateAndHHMM(now.getTime());
+  return { date, timeHHMM, dayOfWeek: new Date(date).getUTCDay() };
 }
 
 /**
@@ -338,12 +312,7 @@ export function getLatestCompleted30mCandle(
   let cursor = new Date(`${ist.date}T12:00:00+05:30`);
 
   for (let dayOffset = 0; dayOffset < 20; dayOffset++) {
-    const candidateDate = new Intl.DateTimeFormat('en-CA', {
-      timeZone: MARKET_CONFIG.timezone,
-      year: 'numeric',
-      month: '2-digit',
-      day: '2-digit',
-    }).format(cursor);
+    const candidateDate = formatIstSessionDate(cursor.getTime());
 
     if (isNseTradingDay(candidateDate)) {
       const slots = getSession30mSlotsForDate(candidateDate, includeShortenedClosingCandle);
@@ -375,12 +344,7 @@ export function getNextScheduled30mSync(
   let cursor = new Date(`${ist.date}T12:00:00+05:30`);
 
   for (let dayOffset = 0; dayOffset < 20; dayOffset++) {
-    const candidateDate = new Intl.DateTimeFormat('en-CA', {
-      timeZone: MARKET_CONFIG.timezone,
-      year: 'numeric',
-      month: '2-digit',
-      day: '2-digit',
-    }).format(cursor);
+    const candidateDate = formatIstSessionDate(cursor.getTime());
 
     if (isNseTradingDay(candidateDate)) {
       const slots = getSession30mSlotsForDate(candidateDate, includeShortenedClosingCandle);
@@ -388,12 +352,7 @@ export function getNextScheduled30mSync(
         const triggerMs = slot.endMs + effectiveDelayMs;
         if (triggerMs > nowMs) {
           const d = new Date(triggerMs);
-          const hhmm = new Intl.DateTimeFormat('en-GB', {
-            timeZone: MARKET_CONFIG.timezone,
-            hour: '2-digit',
-            minute: '2-digit',
-            hour12: false,
-          }).format(d);
+          const hhmm = toIstDateAndHHMM(d.getTime()).hhmm;
           return {
             scheduledAt: d.toISOString(),
             targetCandleStart: slot.candleStart,
@@ -427,12 +386,7 @@ export function getLatestCompleted1hCandle(
   let cursor = new Date(`${ist.date}T12:00:00+05:30`);
 
   for (let dayOffset = 0; dayOffset < 20; dayOffset++) {
-    const candidateDate = new Intl.DateTimeFormat('en-CA', {
-      timeZone: MARKET_CONFIG.timezone,
-      year: 'numeric',
-      month: '2-digit',
-      day: '2-digit',
-    }).format(cursor);
+    const candidateDate = formatIstSessionDate(cursor.getTime());
 
     if (isNseTradingDay(candidateDate)) {
       const slots = getNse1hSlotsForDate(candidateDate, includeShortenedClosingCandle);
@@ -462,12 +416,7 @@ export function getNextScheduled1hSync(
   let cursor = new Date(`${ist.date}T12:00:00+05:30`);
 
   for (let dayOffset = 0; dayOffset < 20; dayOffset++) {
-    const candidateDate = new Intl.DateTimeFormat('en-CA', {
-      timeZone: MARKET_CONFIG.timezone,
-      year: 'numeric',
-      month: '2-digit',
-      day: '2-digit',
-    }).format(cursor);
+    const candidateDate = formatIstSessionDate(cursor.getTime());
 
     if (isNseTradingDay(candidateDate)) {
       const slots = getNse1hSlotsForDate(candidateDate, includeShortenedClosingCandle);
@@ -475,12 +424,7 @@ export function getNextScheduled1hSync(
         const triggerMs = slot.endMs + delayMinutes * 60_000;
         if (triggerMs > nowMs) {
           const d = new Date(triggerMs);
-          const hhmm = new Intl.DateTimeFormat('en-GB', {
-            timeZone: MARKET_CONFIG.timezone,
-            hour: '2-digit',
-            minute: '2-digit',
-            hour12: false,
-          }).format(d);
+          const hhmm = toIstDateAndHHMM(d.getTime()).hhmm;
           return {
             scheduledAt: d.toISOString(),
             targetCandleStart: slot.candleStart,

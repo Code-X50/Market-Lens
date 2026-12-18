@@ -442,6 +442,19 @@ test('DataCedar v3 parser handles 15m->30m aggregation, ts_ms, string volume, an
     adjustmentMode: 'TRADINGVIEW_ADJUSTED',
     nowMs: Date.parse('2026-12-14T16:00:00+05:30'),
   });
+  const rawRows = sub15Payload.data.slice(0, 2).map(bar => ({
+    ...bar, symbol: 'NSE:RELIANCE', timeframe: '15Min', adjustment: 'raw',
+    expected_minutes: 15, constituent_minutes: '15',
+  }));
+  const parseRaw = (data: unknown[], adjustmentMode: 'RAW' | 'TRADINGVIEW_ADJUSTED' = 'RAW') =>
+    parseDataCedarSubBarsTo30m({ data }, {
+      symbols: ['RELIANCE'], exchange: 'NSE', sourceIntervalMinutes: 15,
+      adjustmentMode, nowMs: Date.parse('2026-12-14T16:00:00+05:30'),
+    }).candlesBySymbol.get('RELIANCE')?.length;
+  assert.equal(parseRaw(rawRows), 1);
+  assert.equal(parseRaw(rawRows, 'TRADINGVIEW_ADJUSTED'), 0);
+  assert.equal(parseRaw([rawRows[0], { ...rawRows[1], constituent_minutes: '9' }]), 0);
+  assert.equal(parseRaw([rawRows[0], { ...rawRows[1], volume: null }]), 0);
   const relBars = parsed30m.candlesBySymbol.get('RELIANCE');
   assert.equal(relBars?.length, 1);
   assert.equal(relBars?.[0].timeframe, '30m');

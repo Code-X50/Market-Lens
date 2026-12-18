@@ -307,6 +307,25 @@ test('V7.2 Stage 6.2: Executable fill strictly respects publication + delivery l
   assert.equal(midDayFill.nextDayOpenSession, '2026-12-18');
   assert.equal(midDayFill.nextDayOpenRawPrice, 114.0);
 
+  const trade = {
+    engine: 'V7' as const, symbol: 'FILLTEST', signalTime: slots[1].candleEnd, daily,
+    entryBarIdx: 0, stopPrice: 101, mainResistance: 112, slippageSide: 0,
+    fillMode: 'INTRADAY_EXECUTABLE' as const, overrideRawEntryPrice: 103,
+    overrideEntryTimestamp: slots[3].candleStart, entrySessionBars: m30,
+  };
+  // The daily low of 99 occurred before the 103 fill. The first post-fill exit is the 107 target.
+  assert.equal(evalV7.simulateReplayTrade(trade).exitReason, 'GAP_TARGET');
+  assert.equal(evalV7.simulateReplayTrade({ ...trade, stopPrice: 101.25 }).exitReason, 'TARGET_2R');
+  assert.equal(evalV7.simulateReplayTrade({ ...trade, entrySessionBars: m30.slice(0, 5) }).resolved, false);
+  assert.equal(evalV7.simulateReplayTrade({ ...trade, entrySessionBars: [] }).fillStatus, 'EXECUTION_UNAVAILABLE');
+  const missing = evalV7.resolveExecutableReplayFill({
+    signalTime: slots[1].candleEnd,
+    m30: m30.filter((_, idx) => idx !== 3),
+    daily: [daily[0], { ...daily[1], sessionDate: '2026-12-21' }],
+  });
+  assert.equal(missing.intradayFillStatus, 'EXECUTION_UNAVAILABLE');
+  assert.equal(missing.nextDayOpenBarIdx, null);
+
   // Signal completes on final slot 12 (15:15-15:30 IST): no subsequent same-day 30M bar exists.
   // Must mark intraday fill EXECUTION_UNAVAILABLE (never fabricate or backdate) and report next-day-open separately.
   const eodFill = resolveExecutableReplayFill!({

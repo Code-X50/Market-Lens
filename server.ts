@@ -151,14 +151,14 @@ async function startServer(): Promise<void> {
   const port = Number(process.env.PORT || 3000);
   const server = app.listen(port, '0.0.0.0', () => {
     console.log(
-      `MarketLens V5 (${MARKET_CONFIG.timeframe}, auto=${autoCfg.universe}, mode=${autoCfg.schedulerMode}) listening on http://0.0.0.0:${port}`
+      `MarketLens V7.2 (${MARKET_CONFIG.timeframe}, auto=${autoCfg.universe}, mode=${autoCfg.schedulerMode}) listening on http://0.0.0.0:${port}`
     );
 
     // Non-blocking startup verification of official Nifty 500 membership (keeps HTTP startup instant)
     void ensureVerifiedNifty500Universe(db, { maxAgeHours: 24, timeoutMs: 10_000 })
       .then((res) => {
         console.log(
-          `MarketLens V5 Nifty 500 verification: ${res.status} (${res.memberCount} constituents${
+          `MarketLens V7.2 Nifty 500 verification: ${res.status} (${res.memberCount} constituents${
             res.lastVerifiedAt ? `, verified ${res.lastVerifiedAt}` : ''
           }).`
         );
@@ -177,7 +177,7 @@ async function startServer(): Promise<void> {
   const gracefulShutdown = (signal: string) => {
     if (shuttingDown) return;
     shuttingDown = true;
-    console.log(`Received ${signal}; shutting down MarketLens V5 cleanly...`);
+    console.log(`Received ${signal}; shutting down MarketLens V7.2 cleanly...`);
     stop30mScheduler();
     requestSyncShutdown();
     requestScanShutdown();

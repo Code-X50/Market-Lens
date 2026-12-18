@@ -530,6 +530,20 @@ test('V7.2 Stage 2 Delivery Boundary: processOutboxEntryDelivery suppresses expi
   });
   assert.equal(validEval.status, 'EARLY_ENTRY');
 
+  for (const patch of [
+    { armingTime: '2026-12-15T10:00:00.000Z' },
+    { triggeredAt: null },
+    { triggeredAt: '2026-12-18T10:00:00.000Z' },
+    { triggerCandleStart: null },
+    { createdAt: 'invalid' },
+  ]) {
+    const evaluation = { ...validEval, activePlan: { ...validEval.activePlan!, ...patch } };
+    assert.equal(revalidateEntryAtDelivery({ evaluation, now, currentQuotePrice: 101 }).allowed, false);
+  }
+  for (const currentQuotePrice of [null, 99.95, 100]) {
+    assert.equal(revalidateEntryAtDelivery({ evaluation: validEval, now, currentQuotePrice }).allowed, false);
+  }
+
   // Queue-only when no sender is supplied
   const queueOnly = await processOutboxEntryDelivery({
     evaluation: validEval,

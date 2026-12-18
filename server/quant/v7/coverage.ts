@@ -33,7 +33,7 @@ function countNseSessionsBetween(fromSessionDate: string, toSessionDate: string)
   const end = new Date(`${toSessionDate}T00:00:00Z`);
   let sessions = 0;
   const cur = new Date(start.getTime() + 86400_000);
-  while (cur <= end && sessions < 120) {
+  while (cur <= end && sessions < V7_CONFIG.requiredBars['1d']) {
     const iso = cur.toISOString().slice(0, 10);
     if (isNseTradingDay(iso)) sessions++;
     cur.setUTCDate(cur.getUTCDate() + 1);
@@ -55,17 +55,17 @@ function getExpectedWeeklySessionStart(expectedDailyDate: string): string {
 /**
  * Computes the exact latest due completed NSE 2H bucket at `now` (never approximated from 30M lag).
  */
-export function getLatestExpected2hBucket(now: Date): {
+export function getLatestExpected2hBucket(now: Date, includeShort = true): {
   sessionDate: string;
   candleStart: string;
   candleEnd: string;
   slotIndex: number;
 } {
   const nowMs = now.getTime();
-  const latest30m = getLatestCompleted30mCandle(now, true);
+  const latest30m = getLatestCompleted30mCandle(now, includeShort);
   // Check slots for latest30m.sessionDate backwards to find the latest completed 2H bucket <= nowMs
   const tryDate = (sessionDate: string) => {
-    const slots = getNse2hSlotsForDate(sessionDate, true);
+    const slots = getNse2hSlotsForDate(sessionDate, includeShort);
     for (let i = slots.length - 1; i >= 0; i--) {
       if (slots[i].endMs <= nowMs) {
         return {
@@ -148,6 +148,7 @@ export function evaluateV7Eligibility(args: {
   isCachedSnapshot: boolean;
   isReplayMode?: boolean;
   isHistoricalHydration?: boolean;
+  includeShortenedClosingCandle?: boolean;
   listingDate?: string | null;
   excludedNonFinal30m?: number;
   excludedFutureAvailable30m?: number;
@@ -179,11 +180,12 @@ export function evaluateV7Eligibility(args: {
     syncMeta,
   } = args;
 
+  const includeShort = args.includeShortenedClosingCandle ?? true;
   const expectedDailyDate = getLatestExpectedCompletedSession(now);
   const expectedWeeklyDate = getExpectedWeeklySessionStart(expectedDailyDate);
-  const expected30mSlot = getLatestCompleted30mCandle(now, true);
+  const expected30mSlot = getLatestCompleted30mCandle(now, includeShort);
   const expected30mIso = expected30mSlot.candleStart;
-  const expected2hBucket = getLatestExpected2hBucket(now);
+  const expected2hBucket = getLatestExpected2hBucket(now, includeShort);
 
   // Benchmark freshness & weekly alignment checks (not just raw row counts!)
   const lastBench1d = benchmarkDaily.length > 0 ? benchmarkDaily[benchmarkDaily.length - 1] : null;
@@ -211,7 +213,11 @@ export function evaluateV7Eligibility(args: {
   const isVerifiedNewListing = (() => {
     if (candles1d.length === 0 || candles1d.length >= V7_CONFIG.requiredBars['1d']) return false;
     if (!hasVerifiedListingDate) return false;
-    const sessionsSinceListing = countNseSessionsBetween(listingDate!.trim(), expectedDailyDate);
+    const date = listingDate!.trim();
+    const ms = Date.parse(date);
+    if (!Number.isFinite(ms) || new Date(ms).toISOString().slice(0, 10) !== date ||
+        date > expectedDailyDate || date > candles1d[0].sessionDate) return false;
+    const sessionsSinceListing = countNseSessionsBetween(date, expectedDailyDate);
     return sessionsSinceListing < V7_CONFIG.requiredBars['1d'];
   })();
 
@@ -305,7 +311,7 @@ export function evaluateV7Eligibility(args: {
       lag30m = Math.max(1, Math.round((expMs - gotMs) / (30 * 60_000)));
     } else {
       const sessDiff = countNseSessionsBetween(last30m.sessionDate, expected30mSlot.sessionDate);
-      lag30m = Math.max(1, sessDiff * 13);
+      lag30m = Math.max(1, sessDiff * (includeShort ? 13 : 12));
     }
   }
   const internalGaps30m = countInternal30mGaps(candles30m, 5);
@@ -362,13 +368,13 @@ export function evaluateV7Eligibility(args: {
     if (got2hMs >= exp2hMs) {
       lag2h = 0;
     } else if (last2h.sessionDate === expected2hBucket.sessionDate) {
-      const slotsToday = getNse2hSlotsForDate(last2h.sessionDate, true);
+      const slotsToday = getNse2hSlotsForDate(last2h.sessionDate, includeShort);
       const gotIdx = slotsToday.findIndex((s) => s.candleStart === last2h.candleStart);
       const expIdx = slotsToday.findIndex((s) => s.candleStart === expected2hBucket.candleStart);
       lag2h = gotIdx >= 0 && expIdx >= 0 ? Math.max(1, expIdx - gotIdx) : 1;
     } else {
       const sessDiff = countNseSessionsBetween(last2h.sessionDate, expected2hBucket.sessionDate);
-      lag2h = Math.max(1, sessDiff * 4);
+      lag2h = Math.max(1, sessDiff * (includeShort ? 4 : 3));
     }
   }
 

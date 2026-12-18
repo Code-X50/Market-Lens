@@ -187,7 +187,7 @@ export interface Nse2hSlot {
   candleEnd: string;    // ISO-8601 UTC instant
   startMs: number;
   endMs: number;
-  durationMinutes: 120 | 15;
+  durationMinutes: number; // shortened sessions can have other partial durations
   isSessionPartial: boolean;
   isShortenedClosingCandle: boolean;
 }
